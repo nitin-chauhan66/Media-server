@@ -22,6 +22,9 @@ on:
           - release
           - debug
 
+permissions:
+  contents: read
+
 jobs:
   build-apk:
     name: Build Android APK (${{ inputs.build_type || 'release' }})
