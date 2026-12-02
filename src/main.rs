@@ -239,6 +239,7 @@ mod tests {
             duration_secs: None,
             taken_at: "2026-12-01T12:00:00Z".to_string(),
             created_at: "2026-12-01T12:00:00Z".to_string(),
+            updated_at: "2026-12-01T12:00:00Z".to_string(),
             camera_make: Some("Google".to_string()),
             camera_model: Some("Pixel 9".to_string()),
             lens: None,
@@ -703,6 +704,329 @@ auth:
             .await
             .unwrap();
         assert_eq!(limited.status(), StatusCode::TOO_MANY_REQUESTS);
+
+        let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    #[tokio::test]
+    async fn test_mobile_sync_thumbs_hashes_and_album_patch() {
+        use axum::body::Body;
+        use axum::http::{header, Request, StatusCode};
+        use http_body_util::BodyExt;
+        use tower::ServiceExt;
+
+        let tmp = std::env::temp_dir().join(format!("lumina_mobile_{}", uuid::Uuid::new_v4()));
+        let media_dir = tmp.join("library");
+        let thumb_dir = tmp.join("thumbs");
+        let temp_dir = tmp.join("tmp");
+        std::fs::create_dir_all(&media_dir).unwrap();
+        std::fs::create_dir_all(&thumb_dir).unwrap();
+        std::fs::create_dir_all(&temp_dir).unwrap();
+
+        let db = Database::open(&tmp.join("mobile.db"), 8192).unwrap();
+        let media = MediaEngine::new(db.clone(), media_dir, thumb_dir, 200, 80, 2, false).unwrap();
+        let profile = DeviceProfile::detect(&tmp);
+        let state = Arc::new(AppState {
+            db,
+            media,
+            device_profile: profile,
+            temp_dir,
+            session_ttl_secs: 3600,
+            argon2_memory_kib: 4096,
+            max_upload_bytes: 10 * 1024 * 1024,
+            config_path: None,
+            cors_allowed_origins: Vec::new(),
+            login_limiter: Arc::new(LoginRateLimiter::default()),
+        });
+        let app = build_router(state);
+
+        // Setup admin + member
+        let setup_res = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/api/auth/setup")
+                    .header(header::CONTENT_TYPE, "application/json")
+                    .body(Body::from(r#"{"username":"admin","password":"password123"}"#))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        let setup_json: serde_json::Value =
+            serde_json::from_slice(&setup_res.into_body().collect().await.unwrap().to_bytes())
+                .unwrap();
+        let admin_token = setup_json["token"].as_str().unwrap().to_string();
+
+        let _ = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/api/auth/users")
+                    .header(header::AUTHORIZATION, format!("Bearer {}", admin_token))
+                    .header(header::CONTENT_TYPE, "application/json")
+                    .body(Body::from(
+                        r#"{"username":"member1","password":"memberpass","is_admin":false}"#,
+                    ))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        let login_member = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/api/auth/login")
+                    .header(header::CONTENT_TYPE, "application/json")
+                    .body(Body::from(
+                        r#"{"username":"member1","password":"memberpass"}"#,
+                    ))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        let member_json: serde_json::Value =
+            serde_json::from_slice(&login_member.into_body().collect().await.unwrap().to_bytes())
+                .unwrap();
+        let member_token = member_json["token"].as_str().unwrap().to_string();
+
+        // Upload a 64x64 PNG as admin
+        let mut png_bytes = Vec::new();
+        {
+            let img = image::RgbaImage::from_pixel(64, 64, image::Rgba([16, 120, 240, 255]));
+            let enc = image::codecs::png::PngEncoder::new(&mut png_bytes);
+            use image::ImageEncoder;
+            enc.write_image(img.as_raw(), 64, 64, image::ColorType::Rgba8.into())
+                .unwrap();
+        }
+        let boundary = "----LuminaMobileBoundary";
+        let mut mp_body = Vec::new();
+        mp_body.extend_from_slice(
+            format!(
+                "--{b}\r\nContent-Disposition: form-data; name=\"file\"; filename=\"mob.png\"\r\nContent-Type: image/png\r\n\r\n",
+                b = boundary
+            )
+            .as_bytes(),
+        );
+        mp_body.extend_from_slice(&png_bytes);
+        mp_body.extend_from_slice(format!("\r\n--{}--\r\n", boundary).as_bytes());
+
+        let up_res = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/api/media/upload")
+                    .header(header::AUTHORIZATION, format!("Bearer {}", admin_token))
+                    .header(
+                        header::CONTENT_TYPE,
+                        format!("multipart/form-data; boundary={}", boundary),
+                    )
+                    .body(Body::from(mp_body))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(up_res.status(), StatusCode::CREATED);
+        let up_json: serde_json::Value =
+            serde_json::from_slice(&up_res.into_body().collect().await.unwrap().to_bytes()).unwrap();
+        let media_id = up_json["uploaded"][0]["id"].as_str().unwrap().to_string();
+        let sha256 = up_json["uploaded"][0]["sha256"].as_str().unwrap().to_string();
+
+        // Multi-size thumb (?size=sm) + ETag + 304 Not Modified
+        let thumb_res = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("GET")
+                    .uri(format!("/api/media/{}/thumb?size=sm", media_id))
+                    .header(header::AUTHORIZATION, format!("Bearer {}", admin_token))
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(thumb_res.status(), StatusCode::OK);
+        let etag = thumb_res
+            .headers()
+            .get(header::ETAG)
+            .unwrap()
+            .to_str()
+            .unwrap()
+            .to_string();
+        assert!(etag.contains("-sm"));
+
+        let not_mod = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("GET")
+                    .uri(format!("/api/media/{}/thumb?size=sm", media_id))
+                    .header(header::AUTHORIZATION, format!("Bearer {}", admin_token))
+                    .header(header::IF_NONE_MATCH, &etag)
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(not_mod.status(), StatusCode::NOT_MODIFIED);
+
+        // Pre-upload hash deduplication check (admin sees it, member does not)
+        let admin_hash_res = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/api/media/check-hashes")
+                    .header(header::AUTHORIZATION, format!("Bearer {}", admin_token))
+                    .header(header::CONTENT_TYPE, "application/json")
+                    .body(Body::from(format!(
+                        r#"{{"hashes":["{}","{}"]}}"#,
+                        sha256,
+                        "0".repeat(64)
+                    )))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(admin_hash_res.status(), StatusCode::OK);
+        let admin_hash_json: serde_json::Value = serde_json::from_slice(
+            &admin_hash_res.into_body().collect().await.unwrap().to_bytes(),
+        )
+        .unwrap();
+        assert_eq!(admin_hash_json["existing"].as_array().unwrap().len(), 1);
+
+        let member_hash_res = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/api/media/check-hashes")
+                    .header(header::AUTHORIZATION, format!("Bearer {}", member_token))
+                    .header(header::CONTENT_TYPE, "application/json")
+                    .body(Body::from(format!(r#"{{"hashes":["{}"]}}"#, sha256)))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        let member_hash_json: serde_json::Value = serde_json::from_slice(
+            &member_hash_res.into_body().collect().await.unwrap().to_bytes(),
+        )
+        .unwrap();
+        assert_eq!(member_hash_json["existing"].as_array().unwrap().len(), 0);
+
+        // Timeline buckets & incremental sync
+        let buckets_res = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("GET")
+                    .uri("/api/media/buckets")
+                    .header(header::AUTHORIZATION, format!("Bearer {}", admin_token))
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(buckets_res.status(), StatusCode::OK);
+        let buckets_json: serde_json::Value = serde_json::from_slice(
+            &buckets_res.into_body().collect().await.unwrap().to_bytes(),
+        )
+        .unwrap();
+        assert_eq!(buckets_json["buckets"][0]["count"], 1);
+
+        let sync1_res = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("GET")
+                    .uri("/api/media/sync")
+                    .header(header::AUTHORIZATION, format!("Bearer {}", admin_token))
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(sync1_res.status(), StatusCode::OK);
+        let sync1_json: serde_json::Value =
+            serde_json::from_slice(&sync1_res.into_body().collect().await.unwrap().to_bytes())
+                .unwrap();
+        assert_eq!(sync1_json["items"].as_array().unwrap().len(), 1);
+        let sync_cursor = sync1_json["server_time"].as_str().unwrap().to_string();
+
+        // Album creation + PATCH rename
+        let album_res = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/api/albums")
+                    .header(header::AUTHORIZATION, format!("Bearer {}", admin_token))
+                    .header(header::CONTENT_TYPE, "application/json")
+                    .body(Body::from(r#"{"name":"Draft"}"#))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        let album_json: serde_json::Value =
+            serde_json::from_slice(&album_res.into_body().collect().await.unwrap().to_bytes())
+                .unwrap();
+        let album_id = album_json["id"].as_str().unwrap().to_string();
+
+        let patch_album_res = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("PATCH")
+                    .uri(format!("/api/albums/{}", album_id))
+                    .header(header::AUTHORIZATION, format!("Bearer {}", admin_token))
+                    .header(header::CONTENT_TYPE, "application/json")
+                    .body(Body::from(r#"{"name":"Vacation 2026"}"#))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(patch_album_res.status(), StatusCode::OK);
+        let patch_album_json: serde_json::Value = serde_json::from_slice(
+            &patch_album_res.into_body().collect().await.unwrap().to_bytes(),
+        )
+        .unwrap();
+        assert_eq!(patch_album_json["name"], "Vacation 2026");
+
+        // Delete media and verify incremental sync reports deleted_ids
+        let del_res = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("DELETE")
+                    .uri(format!("/api/media/{}", media_id))
+                    .header(header::AUTHORIZATION, format!("Bearer {}", admin_token))
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(del_res.status(), StatusCode::OK);
+
+        let sync2_res = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("GET")
+                    .uri(format!("/api/media/sync?updated_after={}", sync_cursor))
+                    .header(header::AUTHORIZATION, format!("Bearer {}", admin_token))
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(sync2_res.status(), StatusCode::OK);
+        let sync2_json: serde_json::Value =
+            serde_json::from_slice(&sync2_res.into_body().collect().await.unwrap().to_bytes())
+                .unwrap();
+        assert_eq!(sync2_json["deleted_ids"][0], media_id);
 
         let _ = std::fs::remove_dir_all(&tmp);
     }

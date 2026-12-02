@@ -4,10 +4,11 @@ use crate::auth::{
 };
 use crate::db::Database;
 use crate::hardware::DeviceProfile;
-use crate::media::MediaEngine;
+use crate::media::{MediaEngine, ThumbSize};
 use crate::models::{
-    AlbumItemsRequest, BatchMediaRequest, ChangePasswordRequest, CreateAlbumRequest,
-    CreateUserRequest, LoginRequest, MediaQuery, SetupRequest, UpdateMediaRequest,
+    AlbumItemsRequest, BatchMediaRequest, ChangePasswordRequest, CheckHashesRequest,
+    CheckHashesResponse, CreateAlbumRequest, CreateUserRequest, LoginRequest, MediaQuery,
+    MediaSyncQuery, SetupRequest, ThumbSizeQuery, UpdateAlbumRequest, UpdateMediaRequest,
 };
 use axum::{
     body::Body,
@@ -119,6 +120,9 @@ pub fn build_router(state: Arc<AppState>) -> Router {
         // Protected media & system routes
         .route("/api/system/specs", get(system_specs))
         .route("/api/media", get(list_media))
+        .route("/api/media/sync", get(sync_media))
+        .route("/api/media/buckets", get(media_buckets))
+        .route("/api/media/check-hashes", post(check_hashes))
         .route(
             "/api/media/upload",
             post(upload_media).layer(DefaultBodyLimit::max(max_upload)),
@@ -133,7 +137,7 @@ pub fn build_router(state: Arc<AppState>) -> Router {
         .route("/api/media/:id/file", get(stream_media_file))
         .route("/api/media/:id/thumb", get(serve_thumbnail))
         .route("/api/albums", get(list_albums).post(create_album))
-        .route("/api/albums/:id", delete(delete_album))
+        .route("/api/albums/:id", delete(delete_album).patch(update_album))
         .route("/api/albums/:id/items", post(add_album_items))
         .route(
             "/api/albums/:id/items/:media_id",
@@ -147,7 +151,17 @@ pub fn build_router(state: Arc<AppState>) -> Router {
             CorsLayer::new()
                 .allow_origin(AllowOrigin::list(allowed_origins))
                 .allow_methods([Method::GET, Method::POST, Method::PATCH, Method::DELETE])
-                .allow_headers([header::AUTHORIZATION, header::CONTENT_TYPE])
+                .allow_headers([
+                    header::AUTHORIZATION,
+                    header::CONTENT_TYPE,
+                    header::RANGE,
+                    header::IF_NONE_MATCH,
+                ])
+                .expose_headers([
+                    header::ETAG,
+                    header::CONTENT_RANGE,
+                    header::ACCEPT_RANGES,
+                ])
                 .allow_credentials(true),
         )
     };
@@ -656,6 +670,59 @@ async fn list_media(
     Ok(Json(res))
 }
 
+async fn sync_media(
+    State(state): State<Arc<AppState>>,
+    AuthUser(user): AuthUser,
+    Query(query): Query<MediaSyncQuery>,
+) -> Result<impl IntoResponse, AppError> {
+    let db = state.db.clone();
+    let res = tokio::task::spawn_blocking(move || db.sync_media_for_user(&query, &user)).await??;
+    Ok(Json(res))
+}
+
+#[derive(serde::Deserialize)]
+struct BucketsQuery {
+    trashed: Option<bool>,
+    favorite: Option<bool>,
+    kind: Option<String>,
+}
+
+async fn media_buckets(
+    State(state): State<Arc<AppState>>,
+    AuthUser(user): AuthUser,
+    Query(query): Query<BucketsQuery>,
+) -> Result<impl IntoResponse, AppError> {
+    let db = state.db.clone();
+    let trashed = query.trashed.unwrap_or(false);
+    let favorite = query.favorite;
+    let kind = query.kind;
+    let buckets = tokio::task::spawn_blocking(move || {
+        db.list_timeline_buckets_for_user(trashed, favorite, kind.as_deref(), &user)
+    })
+    .await??;
+    Ok(Json(json!({ "buckets": buckets })))
+}
+
+async fn check_hashes(
+    State(state): State<Arc<AppState>>,
+    AuthUser(user): AuthUser,
+    Json(req): Json<CheckHashesRequest>,
+) -> Result<impl IntoResponse, AppError> {
+    if req.hashes.len() > 500 {
+        return Ok((
+            StatusCode::BAD_REQUEST,
+            Json(json!({ "error": "Maximum 500 hashes per request" })),
+        )
+            .into_response());
+    }
+    let db = state.db.clone();
+    let existing = tokio::task::spawn_blocking(move || {
+        db.check_existing_hashes_for_user(&req.hashes, &user)
+    })
+    .await??;
+    Ok(Json(CheckHashesResponse { existing }).into_response())
+}
+
 async fn get_media(
     State(state): State<Arc<AppState>>,
     AuthUser(user): AuthUser,
@@ -715,14 +782,14 @@ async fn delete_media(
     };
 
     let orig_path = state.media.original_path(&item.relative_path);
-    let thumb_path = state.media.thumb_path(&item.sha256);
+    let sha256 = item.sha256.clone();
 
     let db = state.db.clone();
     let deleted =
         tokio::task::spawn_blocking(move || db.delete_media_for_user(&id, &user)).await??;
     if deleted {
         let _ = tokio::fs::remove_file(orig_path).await;
-        let _ = tokio::fs::remove_file(thumb_path).await;
+        state.media.remove_all_thumbs(&sha256).await;
     }
 
     Ok(Json(json!({ "deleted": deleted })).into_response())
@@ -737,7 +804,7 @@ async fn empty_trash(
     let count = removed.len();
     for (rel_path, sha256) in removed {
         let _ = tokio::fs::remove_file(state.media.original_path(&rel_path)).await;
-        let _ = tokio::fs::remove_file(state.media.thumb_path(&sha256)).await;
+        state.media.remove_all_thumbs(&sha256).await;
     }
     Ok(Json(json!({ "deleted_count": count })))
 }
@@ -843,6 +910,8 @@ async fn serve_thumbnail(
     State(state): State<Arc<AppState>>,
     AuthUser(user): AuthUser,
     Path(id): Path<String>,
+    Query(query): Query<ThumbSizeQuery>,
+    headers: HeaderMap,
 ) -> Result<Response, AppError> {
     let db = state.db.clone();
     let item = tokio::task::spawn_blocking(move || db.get_media_for_user(&id, &user)).await??;
@@ -853,7 +922,25 @@ async fn serve_thumbnail(
         return Ok(StatusCode::NOT_FOUND.into_response());
     }
 
-    let thumb_path = state.media.thumb_path(&item.sha256);
+    let size = ThumbSize::parse(query.size.as_deref());
+    let etag = format!("\"{}-{}\"", item.sha256, size.as_str());
+    if let Some(inm) = headers.get(header::IF_NONE_MATCH).and_then(|v| v.to_str().ok()) {
+        let matches = inm
+            .split(',')
+            .any(|tag| tag.trim() == etag || tag.trim() == "*");
+        if matches {
+            return Ok(Response::builder()
+                .status(StatusCode::NOT_MODIFIED)
+                .header(header::ETAG, &etag)
+                .header(header::CACHE_CONTROL, "private, max-age=31536000, immutable")
+                .body(Body::empty())
+                .unwrap());
+        }
+    }
+
+    let Some(thumb_path) = state.media.ensure_thumbnail_size(&item, size).await? else {
+        return Ok(StatusCode::NOT_FOUND.into_response());
+    };
     let Ok(file) = tokio::fs::File::open(&thumb_path).await else {
         return Ok(StatusCode::NOT_FOUND.into_response());
     };
@@ -865,6 +952,7 @@ async fn serve_thumbnail(
         .status(StatusCode::OK)
         .header(header::CONTENT_TYPE, "image/jpeg")
         .header(header::X_CONTENT_TYPE_OPTIONS, "nosniff")
+        .header(header::ETAG, etag)
         .header(header::CACHE_CONTROL, "private, max-age=31536000, immutable")
         .body(body)
         .unwrap())
@@ -996,6 +1084,30 @@ async fn create_album(
     })
     .await??;
     Ok((StatusCode::CREATED, Json(album)).into_response())
+}
+
+async fn update_album(
+    State(state): State<Arc<AppState>>,
+    AuthUser(user): AuthUser,
+    Path(id): Path<String>,
+    Json(req): Json<UpdateAlbumRequest>,
+) -> Result<impl IntoResponse, AppError> {
+    if let Some(ref name) = req.name {
+        if name.trim().is_empty() {
+            return Ok((
+                StatusCode::BAD_REQUEST,
+                Json(json!({ "error": "Album name cannot be empty" })),
+            )
+                .into_response());
+        }
+    }
+    let db = state.db.clone();
+    let updated =
+        tokio::task::spawn_blocking(move || db.update_album_for_user(&id, &req, &user)).await??;
+    match updated {
+        Some(album) => Ok(Json(album).into_response()),
+        None => Ok((StatusCode::NOT_FOUND, Json(json!({ "error": "Album not found" }))).into_response()),
+    }
 }
 
 async fn delete_album(

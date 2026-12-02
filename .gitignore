@@ -6,3 +6,10 @@ config.yaml
 *.db-wal
 *.part
 .DS_Store
+mobile/node_modules/
+mobile/.expo/
+mobile/dist/
+mobile/web-build/
+mobile/.env*
+mobile/ios/
+mobile/android/

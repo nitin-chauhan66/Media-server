@@ -1,0 +1,140 @@
+export type MediaKind = 'photo' | 'video';
+
+export interface MediaItem {
+  id: string;
+  sha256: string;
+  filename: string;
+  relative_path: string;
+  mime_type: string;
+  kind: MediaKind;
+  size_bytes: number;
+  width: number | null;
+  height: number | null;
+  duration_secs: number | null;
+  taken_at: string;
+  created_at: string;
+  updated_at?: string;
+  camera_make: string | null;
+  camera_model: string | null;
+  lens: string | null;
+  iso: number | null;
+  aperture: string | null;
+  shutter_speed: string | null;
+  focal_length: string | null;
+  gps_lat: number | null;
+  gps_lon: number | null;
+  has_thumb: boolean;
+  is_favorite: boolean;
+  is_trashed: boolean;
+  caption: string | null;
+  owner_id?: string;
+}
+
+export interface Album {
+  id: string;
+  name: string;
+  description: string | null;
+  cover_media_id: string | null;
+  item_count: number;
+  created_at: string;
+}
+
+export interface UserInfo {
+  id: string;
+  username: string;
+  display_name: string | null;
+  is_admin: boolean;
+  created_at: string;
+}
+
+export interface AuthStatusResponse {
+  authenticated: boolean;
+  needs_setup: boolean;
+  user: UserInfo | null;
+}
+
+export interface AuthTokenResponse {
+  token: string;
+  user: UserInfo;
+}
+
+export interface PagedMediaResponse {
+  items: MediaItem[];
+  total: number;
+  limit: number;
+  offset: number;
+}
+
+export interface MediaSyncResponse {
+  items: MediaItem[];
+  deleted_ids: string[];
+  server_time: string;
+  total: number;
+  has_more: boolean;
+}
+
+export interface TimelineBucket {
+  date: string;
+  count: number;
+}
+
+export interface LibraryStats {
+  total_items: number;
+  total_photos: number;
+  total_videos: number;
+  total_favorites: number;
+  total_trashed: number;
+  total_albums: number;
+  total_size_bytes: number;
+}
+
+export interface SystemSpecs {
+  device: {
+    cpu_brand: string;
+    cpu_cores: number;
+    total_ram_mb: number;
+    disk_available_gb: number;
+    ffmpeg_available: boolean;
+    tuning: {
+      tier: string;
+      async_workers: number;
+      blocking_workers: number;
+      thumb_concurrency: number;
+      sqlite_cache_kb: number;
+      stream_chunk_bytes: number;
+      thumb_max_px: number;
+    };
+  };
+  library: LibraryStats;
+  paths: {
+    config_file: string | null;
+    media_dir: string;
+    thumb_dir: string;
+    temp_dir: string;
+  };
+}
+
+export type ThumbSize = 'sm' | 'md' | 'lg';
+export type GridDensity = 2 | 3 | 4 | 5;
+export type ThemePreference = 'system' | 'light' | 'dark';
+export type AppTab = 'photos' | 'albums' | 'search';
+
+export interface BackupSettings {
+  enabled: boolean;
+  wifiOnly: boolean;
+  includeVideos: boolean;
+  lastBackupAt: string | null;
+  lastUploadedCount: number;
+  lastSkippedCount: number;
+}
+
+export interface BackupProgress {
+  running: boolean;
+  phase: 'idle' | 'scanning' | 'hashing' | 'uploading' | 'done' | 'paused' | 'error';
+  message: string;
+  processed: number;
+  total: number;
+  uploaded: number;
+  skipped: number;
+  currentFile?: string;
+}

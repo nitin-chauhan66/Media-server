@@ -1,0 +1,61 @@
+{
+  "expo": {
+    "name": "Lumina Photos",
+    "slug": "lumina-photos",
+    "scheme": "lumina",
+    "version": "1.0.0",
+    "orientation": "default",
+    "icon": "./assets/icon.png",
+    "userInterfaceStyle": "automatic",
+    "ios": {
+      "supportsTablet": true,
+      "infoPlist": {
+        "NSPhotoLibraryUsageDescription": "Lumina Photos needs access to your photo library to back up and upload photos and videos to your self-hosted server.",
+        "NSPhotoLibraryAddUsageDescription": "Lumina Photos needs permission to save downloaded photos and videos to your device.",
+        "NSLocalNetworkUsageDescription": "Lumina Photos connects to your self-hosted Lumina Media server on your local network."
+      }
+    },
+    "android": {
+      "adaptiveIcon": {
+        "backgroundColor": "#F8FAFD",
+        "foregroundImage": "./assets/android-icon-foreground.png",
+        "backgroundImage": "./assets/android-icon-background.png",
+        "monochromeImage": "./assets/android-icon-monochrome.png"
+      },
+      "permissions": [
+        "android.permission.READ_MEDIA_IMAGES",
+        "android.permission.READ_MEDIA_VIDEO",
+        "android.permission.READ_EXTERNAL_STORAGE",
+        "android.permission.WRITE_EXTERNAL_STORAGE",
+        "android.permission.ACCESS_MEDIA_LOCATION",
+        "android.permission.ACCESS_NETWORK_STATE",
+        "android.permission.INTERNET"
+      ],
+      "predictiveBackGestureEnabled": false
+    },
+    "web": {
+      "favicon": "./assets/favicon.png"
+    },
+    "plugins": [
+      "expo-image",
+      "expo-secure-store",
+      "expo-video",
+      "expo-background-task",
+      "expo-sharing",
+      [
+        "expo-media-library",
+        {
+          "photosPermission": "Allow Lumina Photos to read your camera roll for backup and upload.",
+          "savePhotosPermission": "Allow Lumina Photos to save photos and videos to your device.",
+          "isAccessMediaLocationEnabled": true
+        }
+      ],
+      [
+        "expo-image-picker",
+        {
+          "photosPermission": "Allow Lumina Photos to pick photos and videos to upload."
+        }
+      ]
+    ]
+  }
+}
