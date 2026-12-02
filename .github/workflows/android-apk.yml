@@ -60,15 +60,16 @@ jobs:
 
       - name: Setup Gradle
         uses: gradle/actions/setup-gradle@v6
+        with:
+          gradle-version: "9.9.3"
 
       - name: Build Android APK
         working-directory: mobile/android
         run: |
-          chmod +x gradlew
           if [ "${{ inputs.build_type || 'release' }}" = "debug" ]; then
-            ./gradlew assembleDebug --no-daemon
+            gradle assembleDebug --no-daemon
           else
-            ./gradlew assembleRelease --no-daemon
+            gradle assembleRelease --no-daemon
           fi
 
       - name: Upload APK artifact
