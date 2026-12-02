@@ -6,6 +6,9 @@ server:
   port: 8181
   # Maximum upload request body size in MiB (1..=65536)
   max_upload_mb: 4096
+  # Optional CORS allowed origins (leave empty for same-origin only)
+  # cors_allowed_origins:
+  #   - "https://photos.example.com"
 
 storage:
   # SQLite database, thumbnail cache, and temporary upload staging

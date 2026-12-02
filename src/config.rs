@@ -34,6 +34,8 @@ pub struct ServerConfig {
     pub port: u16,
     /// Maximum upload request body size in MiB (1..=65536)
     pub max_upload_mb: usize,
+    /// Optional CORS allowed origins (empty = same-origin only, no wildcard CORS)
+    pub cors_allowed_origins: Vec<String>,
 }
 
 impl Default for ServerConfig {
@@ -42,6 +44,7 @@ impl Default for ServerConfig {
             host: "127.0.0.1".to_string(),
             port: 8181,
             max_upload_mb: 4096,
+            cors_allowed_origins: Vec::new(),
         }
     }
 }
@@ -234,6 +237,15 @@ impl AppConfig {
         }
         if !(1..=65_536).contains(&self.server.max_upload_mb) {
             bail!("server.max_upload_mb must be between 1 and 65536");
+        }
+        for origin in &self.server.cors_allowed_origins {
+            let trimmed = origin.trim();
+            if !(trimmed.starts_with("http://") || trimmed.starts_with("https://")) {
+                bail!(
+                    "server.cors_allowed_origins entry '{}' must start with http:// or https://",
+                    origin
+                );
+            }
         }
 
         // Storage path validation

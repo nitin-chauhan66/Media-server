@@ -2,11 +2,11 @@ use crate::models::{
     Album, LibraryStats, MediaItem, MediaKind, MediaQuery, PagedMediaResponse, UpdateMediaRequest,
     UserInfo,
 };
-use anyhow::Result;
-use chrono::Utc;
+use anyhow::{anyhow, Result};
+use jiff::Timestamp;
 use rusqlite::{params, types::Value, Connection, OptionalExtension};
 use std::path::Path;
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, MutexGuard};
 use uuid::Uuid;
 
 #[derive(Clone)]
@@ -25,6 +25,7 @@ impl Database {
              PRAGMA synchronous = NORMAL;
              PRAGMA foreign_keys = ON;
              PRAGMA temp_store = MEMORY;
+             PRAGMA busy_timeout = 5000;
              PRAGMA cache_size = -{};",
             sqlite_cache_kb.max(4096)
         ))?;
@@ -36,8 +37,14 @@ impl Database {
         Ok(db)
     }
 
+    fn lock_conn(&self) -> Result<MutexGuard<'_, Connection>> {
+        self.conn
+            .lock()
+            .map_err(|_| anyhow!("Database connection mutex poisoned"))
+    }
+
     fn init_schema(&self) -> Result<()> {
-        let conn = self.conn.lock().unwrap();
+        let conn = self.lock_conn()?;
         conn.execute_batch(
             "CREATE TABLE IF NOT EXISTS media_items (
                 id TEXT PRIMARY KEY,
@@ -64,7 +71,8 @@ impl Database {
                 has_thumb INTEGER NOT NULL DEFAULT 0,
                 is_favorite INTEGER NOT NULL DEFAULT 0,
                 is_trashed INTEGER NOT NULL DEFAULT 0,
-                caption TEXT
+                caption TEXT,
+                owner_id TEXT
             );
 
             CREATE INDEX IF NOT EXISTS idx_media_taken_at ON media_items(taken_at DESC);
@@ -78,7 +86,8 @@ impl Database {
                 name TEXT NOT NULL,
                 description TEXT,
                 cover_media_id TEXT,
-                created_at TEXT NOT NULL
+                created_at TEXT NOT NULL,
+                owner_id TEXT
             );
 
             CREATE TABLE IF NOT EXISTS album_items (
@@ -106,45 +115,67 @@ impl Database {
                 created_at TEXT NOT NULL,
                 FOREIGN KEY (user_id) REFERENCES users(id) ON DELETE CASCADE
             );
-            CREATE INDEX IF NOT EXISTS idx_sessions_user ON sessions(user_id);",
+            CREATE INDEX IF NOT EXISTS idx_sessions_user ON sessions(user_id);
+            CREATE INDEX IF NOT EXISTS idx_sessions_expires ON sessions(expires_at);",
+        )?;
+
+        ensure_column(&conn, "media_items", "owner_id", "TEXT")?;
+        ensure_column(&conn, "albums", "owner_id", "TEXT")?;
+        conn.execute_batch(
+            "CREATE INDEX IF NOT EXISTS idx_media_owner ON media_items(owner_id, is_trashed, taken_at DESC);
+             CREATE INDEX IF NOT EXISTS idx_albums_owner ON albums(owner_id);",
         )?;
         Ok(())
     }
 
     pub fn get_by_sha256(&self, sha256: &str) -> Result<Option<MediaItem>> {
-        let conn = self.conn.lock().unwrap();
+        let conn = self.lock_conn()?;
         let mut stmt = conn.prepare("SELECT * FROM media_items WHERE sha256 = ?1 LIMIT 1")?;
         let item = stmt.query_row(params![sha256], row_to_media_item).optional()?;
         Ok(item)
     }
 
     pub fn get_by_relative_path(&self, rel_path: &str) -> Result<Option<MediaItem>> {
-        let conn = self.conn.lock().unwrap();
+        let conn = self.lock_conn()?;
         let mut stmt = conn.prepare("SELECT * FROM media_items WHERE relative_path = ?1 LIMIT 1")?;
         let item = stmt.query_row(params![rel_path], row_to_media_item).optional()?;
         Ok(item)
     }
 
+    pub fn get_media_for_user(&self, id: &str, user: &UserInfo) -> Result<Option<MediaItem>> {
+        let conn = self.lock_conn()?;
+        let mut stmt = conn.prepare(
+            "SELECT * FROM media_items
+             WHERE id = ?1 AND (owner_id = ?2 OR (?3 = 1))
+             LIMIT 1",
+        )?;
+        let item = stmt
+            .query_row(params![id, user.id, user.is_admin as i32], row_to_media_item)
+            .optional()?;
+        Ok(item)
+    }
+
+    #[cfg(test)]
     pub fn get_media(&self, id: &str) -> Result<Option<MediaItem>> {
-        let conn = self.conn.lock().unwrap();
+        let conn = self.lock_conn()?;
         let mut stmt = conn.prepare("SELECT * FROM media_items WHERE id = ?1 LIMIT 1")?;
         let item = stmt.query_row(params![id], row_to_media_item).optional()?;
         Ok(item)
     }
 
     pub fn insert_media(&self, item: &MediaItem) -> Result<()> {
-        let conn = self.conn.lock().unwrap();
+        let conn = self.lock_conn()?;
         conn.execute(
             "INSERT INTO media_items (
                 id, sha256, filename, relative_path, mime_type, kind, size_bytes,
                 width, height, duration_secs, taken_at, created_at,
                 camera_make, camera_model, lens, iso, aperture, shutter_speed,
-                focal_length, gps_lat, gps_lon, has_thumb, is_favorite, is_trashed, caption
+                focal_length, gps_lat, gps_lon, has_thumb, is_favorite, is_trashed, caption, owner_id
             ) VALUES (
                 ?1, ?2, ?3, ?4, ?5, ?6, ?7,
                 ?8, ?9, ?10, ?11, ?12,
                 ?13, ?14, ?15, ?16, ?17, ?18,
-                ?19, ?20, ?21, ?22, ?23, ?24, ?25
+                ?19, ?20, ?21, ?22, ?23, ?24, ?25, ?26
             )",
             params![
                 item.id,
@@ -172,19 +203,29 @@ impl Database {
                 item.is_favorite as i32,
                 item.is_trashed as i32,
                 item.caption,
+                item.owner_id,
             ],
         )?;
         Ok(())
     }
 
-    pub fn list_media(&self, query: &MediaQuery) -> Result<PagedMediaResponse> {
-        let conn = self.conn.lock().unwrap();
+    pub fn list_media_for_user(
+        &self,
+        query: &MediaQuery,
+        user: &UserInfo,
+    ) -> Result<PagedMediaResponse> {
+        let conn = self.lock_conn()?;
         let limit = query.limit.unwrap_or(100).clamp(1, 500);
         let offset = query.offset.unwrap_or(0).max(0);
         let trashed = query.trashed.unwrap_or(false);
 
         let mut where_clauses = vec!["m.is_trashed = ?".to_string()];
         let mut bind_values: Vec<Value> = vec![Value::Integer(if trashed { 1 } else { 0 })];
+
+        if !user.is_admin {
+            where_clauses.push("m.owner_id = ?".to_string());
+            bind_values.push(Value::Text(user.id.clone()));
+        }
 
         if let Some(ref kind) = query.kind {
             if kind == "photo" || kind == "video" {
@@ -201,9 +242,9 @@ impl Database {
         if let Some(ref q) = query.q {
             let trimmed = q.trim();
             if !trimmed.is_empty() {
-                let pattern = format!("%{}%", trimmed);
+                let pattern = format!("%{}%", escape_like(trimmed));
                 where_clauses.push(
-                    "(m.filename LIKE ? OR m.camera_make LIKE ? OR m.camera_model LIKE ? OR m.caption LIKE ? OR m.taken_at LIKE ?)"
+                    "(m.filename LIKE ? ESCAPE '\\' OR m.camera_make LIKE ? ESCAPE '\\' OR m.camera_model LIKE ? ESCAPE '\\' OR m.caption LIKE ? ESCAPE '\\' OR m.taken_at LIKE ? ESCAPE '\\')"
                         .to_string(),
                 );
                 for _ in 0..5 {
@@ -256,38 +297,124 @@ impl Database {
         })
     }
 
-    pub fn update_media(&self, id: &str, req: &UpdateMediaRequest) -> Result<Option<MediaItem>> {
-        let conn = self.conn.lock().unwrap();
-        if let Some(fav) = req.is_favorite {
-            conn.execute(
-                "UPDATE media_items SET is_favorite = ?1 WHERE id = ?2",
-                params![fav as i32, id],
-            )?;
+    pub fn update_media_for_user(
+        &self,
+        id: &str,
+        req: &UpdateMediaRequest,
+        user: &UserInfo,
+    ) -> Result<Option<MediaItem>> {
+        {
+            let conn = self.lock_conn()?;
+            let exists: Option<String> = conn
+                .query_row(
+                    "SELECT id FROM media_items WHERE id = ?1 AND (owner_id = ?2 OR (?3 = 1))",
+                    params![id, user.id, user.is_admin as i32],
+                    |r| r.get(0),
+                )
+                .optional()?;
+            if exists.is_none() {
+                return Ok(None);
+            }
+
+            if let Some(fav) = req.is_favorite {
+                conn.execute(
+                    "UPDATE media_items SET is_favorite = ?1 WHERE id = ?2",
+                    params![fav as i32, id],
+                )?;
+            }
+            if let Some(trashed) = req.is_trashed {
+                conn.execute(
+                    "UPDATE media_items SET is_trashed = ?1 WHERE id = ?2",
+                    params![trashed as i32, id],
+                )?;
+            }
+            if let Some(ref caption) = req.caption {
+                let trimmed = caption.trim();
+                let val: Option<&str> = if trimmed.is_empty() { None } else { Some(trimmed) };
+                conn.execute(
+                    "UPDATE media_items SET caption = ?1 WHERE id = ?2",
+                    params![val, id],
+                )?;
+            }
         }
-        if let Some(trashed) = req.is_trashed {
-            conn.execute(
-                "UPDATE media_items SET is_trashed = ?1 WHERE id = ?2",
-                params![trashed as i32, id],
-            )?;
-        }
-        if let Some(ref caption) = req.caption {
-            conn.execute(
-                "UPDATE media_items SET caption = ?1 WHERE id = ?2",
-                params![caption, id],
-            )?;
-        }
-        drop(conn);
-        self.get_media(id)
+        self.get_media_for_user(id, user)
     }
 
-    pub fn delete_media(&self, id: &str) -> Result<bool> {
-        let conn = self.conn.lock().unwrap();
-        let affected = conn.execute("DELETE FROM media_items WHERE id = ?1", params![id])?;
+    pub fn batch_update_media_for_user(
+        &self,
+        ids: &[String],
+        is_favorite: Option<bool>,
+        is_trashed: Option<bool>,
+        user: &UserInfo,
+    ) -> Result<usize> {
+        let mut conn = self.lock_conn()?;
+        let tx = conn.transaction()?;
+        let mut updated = 0usize;
+        for id in ids {
+            let mut changed = false;
+            if let Some(fav) = is_favorite {
+                let n = tx.execute(
+                    "UPDATE media_items SET is_favorite = ?1
+                     WHERE id = ?2 AND (owner_id = ?3 OR (?4 = 1))",
+                    params![fav as i32, id, user.id, user.is_admin as i32],
+                )?;
+                if n > 0 {
+                    changed = true;
+                }
+            }
+            if let Some(trashed) = is_trashed {
+                let n = tx.execute(
+                    "UPDATE media_items SET is_trashed = ?1
+                     WHERE id = ?2 AND (owner_id = ?3 OR (?4 = 1))",
+                    params![trashed as i32, id, user.id, user.is_admin as i32],
+                )?;
+                if n > 0 {
+                    changed = true;
+                }
+            }
+            if changed {
+                updated += 1;
+            }
+        }
+        tx.commit()?;
+        Ok(updated)
+    }
+
+    pub fn delete_media_for_user(&self, id: &str, user: &UserInfo) -> Result<bool> {
+        let conn = self.lock_conn()?;
+        let affected = conn.execute(
+            "DELETE FROM media_items WHERE id = ?1 AND (owner_id = ?2 OR (?3 = 1))",
+            params![id, user.id, user.is_admin as i32],
+        )?;
         Ok(affected > 0)
     }
 
-    pub fn list_albums(&self) -> Result<Vec<Album>> {
-        let conn = self.conn.lock().unwrap();
+    pub fn empty_trash_for_user(&self, user: &UserInfo) -> Result<Vec<(String, String)>> {
+        let mut conn = self.lock_conn()?;
+        let tx = conn.transaction()?;
+        let mut rows_out = Vec::new();
+        {
+            let mut stmt = tx.prepare(
+                "SELECT relative_path, sha256 FROM media_items
+                 WHERE is_trashed = 1 AND (owner_id = ?1 OR (?2 = 1))",
+            )?;
+            let mapped = stmt.query_map(params![user.id, user.is_admin as i32], |r| {
+                Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?))
+            })?;
+            for r in mapped {
+                rows_out.push(r?);
+            }
+        }
+        tx.execute(
+            "DELETE FROM media_items WHERE is_trashed = 1 AND (owner_id = ?1 OR (?2 = 1))",
+            params![user.id, user.is_admin as i32],
+        )?;
+        tx.commit()?;
+        Ok(rows_out)
+    }
+
+    pub fn list_albums_for_user(&self, user: &UserInfo) -> Result<Vec<Album>> {
+        let conn = self.lock_conn()?;
         let mut stmt = conn.prepare(
             "SELECT a.id, a.name, a.description,
                     COALESCE(a.cover_media_id, (
@@ -303,9 +430,10 @@ impl Database {
                     ) AS item_count,
                     a.created_at
              FROM albums a
+             WHERE (a.owner_id = ?1 OR (?2 = 1))
              ORDER BY a.created_at DESC",
         )?;
-        let rows = stmt.query_map([], |row| {
+        let rows = stmt.query_map(params![user.id, user.is_admin as i32], |row| {
             Ok(Album {
                 id: row.get(0)?,
                 name: row.get(1)?,
@@ -322,13 +450,18 @@ impl Database {
         Ok(albums)
     }
 
-    pub fn create_album(&self, name: &str, description: Option<&str>) -> Result<Album> {
+    pub fn create_album_for_user(
+        &self,
+        name: &str,
+        description: Option<&str>,
+        owner_id: &str,
+    ) -> Result<Album> {
         let id = Uuid::new_v4().to_string();
-        let now = Utc::now().to_rfc3339();
-        let conn = self.conn.lock().unwrap();
+        let now = Timestamp::now().to_string();
+        let conn = self.lock_conn()?;
         conn.execute(
-            "INSERT INTO albums (id, name, description, created_at) VALUES (?1, ?2, ?3, ?4)",
-            params![id, name, description, now],
+            "INSERT INTO albums (id, name, description, created_at, owner_id) VALUES (?1, ?2, ?3, ?4, ?5)",
+            params![id, name, description, now, owner_id],
         )?;
         Ok(Album {
             id,
@@ -340,67 +473,110 @@ impl Database {
         })
     }
 
-    pub fn delete_album(&self, id: &str) -> Result<bool> {
-        let conn = self.conn.lock().unwrap();
-        let affected = conn.execute("DELETE FROM albums WHERE id = ?1", params![id])?;
-        Ok(affected > 0)
-    }
-
-    pub fn add_items_to_album(&self, album_id: &str, media_ids: &[String]) -> Result<usize> {
-        let conn = self.conn.lock().unwrap();
-        let now = Utc::now().to_rfc3339();
-        let mut added = 0;
-        for media_id in media_ids {
-            let res = conn.execute(
-                "INSERT OR IGNORE INTO album_items (album_id, media_id, added_at) VALUES (?1, ?2, ?3)",
-                params![album_id, media_id, now],
-            )?;
-            added += res;
-        }
-        Ok(added)
-    }
-
-    pub fn remove_item_from_album(&self, album_id: &str, media_id: &str) -> Result<bool> {
-        let conn = self.conn.lock().unwrap();
+    pub fn delete_album_for_user(&self, id: &str, user: &UserInfo) -> Result<bool> {
+        let conn = self.lock_conn()?;
         let affected = conn.execute(
-            "DELETE FROM album_items WHERE album_id = ?1 AND media_id = ?2",
-            params![album_id, media_id],
+            "DELETE FROM albums WHERE id = ?1 AND (owner_id = ?2 OR (?3 = 1))",
+            params![id, user.id, user.is_admin as i32],
         )?;
         Ok(affected > 0)
     }
 
-    pub fn get_stats(&self) -> Result<LibraryStats> {
-        let conn = self.conn.lock().unwrap();
+    pub fn add_items_to_album_for_user(
+        &self,
+        album_id: &str,
+        media_ids: &[String],
+        user: &UserInfo,
+    ) -> Result<Option<usize>> {
+        let mut conn = self.lock_conn()?;
+        let owns_album: Option<String> = conn
+            .query_row(
+                "SELECT id FROM albums WHERE id = ?1 AND (owner_id = ?2 OR (?3 = 1))",
+                params![album_id, user.id, user.is_admin as i32],
+                |r| r.get(0),
+            )
+            .optional()?;
+        if owns_album.is_none() {
+            return Ok(None);
+        }
+
+        let now = Timestamp::now().to_string();
+        let tx = conn.transaction()?;
+        let mut added = 0;
+        for media_id in media_ids {
+            let allowed: Option<String> = tx
+                .query_row(
+                    "SELECT id FROM media_items WHERE id = ?1 AND (owner_id = ?2 OR (?3 = 1))",
+                    params![media_id, user.id, user.is_admin as i32],
+                    |r| r.get(0),
+                )
+                .optional()?;
+            if allowed.is_some() {
+                added += tx.execute(
+                    "INSERT OR IGNORE INTO album_items (album_id, media_id, added_at) VALUES (?1, ?2, ?3)",
+                    params![album_id, media_id, now],
+                )?;
+            }
+        }
+        tx.commit()?;
+        Ok(Some(added))
+    }
+
+    pub fn remove_item_from_album_for_user(
+        &self,
+        album_id: &str,
+        media_id: &str,
+        user: &UserInfo,
+    ) -> Result<bool> {
+        let conn = self.lock_conn()?;
+        let affected = conn.execute(
+            "DELETE FROM album_items
+             WHERE album_id = ?1 AND media_id = ?2
+               AND EXISTS (SELECT 1 FROM albums a WHERE a.id = ?1 AND (a.owner_id = ?3 OR (?4 = 1)))",
+            params![album_id, media_id, user.id, user.is_admin as i32],
+        )?;
+        Ok(affected > 0)
+    }
+
+    pub fn get_stats_for_user(&self, user: &UserInfo) -> Result<LibraryStats> {
+        let conn = self.lock_conn()?;
+        let scope = "(owner_id = ?1 OR (?2 = 1))";
+        let uid = &user.id;
+        let adm = user.is_admin as i32;
+
         let total_items: i64 = conn.query_row(
-            "SELECT COUNT(*) FROM media_items WHERE is_trashed = 0",
-            [],
+            &format!("SELECT COUNT(*) FROM media_items WHERE is_trashed = 0 AND {}", scope),
+            params![uid, adm],
             |r| r.get(0),
         )?;
         let total_photos: i64 = conn.query_row(
-            "SELECT COUNT(*) FROM media_items WHERE is_trashed = 0 AND kind = 'photo'",
-            [],
+            &format!("SELECT COUNT(*) FROM media_items WHERE is_trashed = 0 AND kind = 'photo' AND {}", scope),
+            params![uid, adm],
             |r| r.get(0),
         )?;
         let total_videos: i64 = conn.query_row(
-            "SELECT COUNT(*) FROM media_items WHERE is_trashed = 0 AND kind = 'video'",
-            [],
+            &format!("SELECT COUNT(*) FROM media_items WHERE is_trashed = 0 AND kind = 'video' AND {}", scope),
+            params![uid, adm],
             |r| r.get(0),
         )?;
         let total_favorites: i64 = conn.query_row(
-            "SELECT COUNT(*) FROM media_items WHERE is_trashed = 0 AND is_favorite = 1",
-            [],
+            &format!("SELECT COUNT(*) FROM media_items WHERE is_trashed = 0 AND is_favorite = 1 AND {}", scope),
+            params![uid, adm],
             |r| r.get(0),
         )?;
         let total_trashed: i64 = conn.query_row(
-            "SELECT COUNT(*) FROM media_items WHERE is_trashed = 1",
-            [],
+            &format!("SELECT COUNT(*) FROM media_items WHERE is_trashed = 1 AND {}", scope),
+            params![uid, adm],
             |r| r.get(0),
         )?;
-        let total_albums: i64 =
-            conn.query_row("SELECT COUNT(*) FROM albums", [], |r| r.get(0))?;
+        let total_albums: i64 = conn.query_row(
+            &format!("SELECT COUNT(*) FROM albums WHERE {}", scope),
+            params![uid, adm],
+            |r| r.get(0),
+        )?;
         let total_size_bytes: i64 = conn.query_row(
-            "SELECT COALESCE(SUM(size_bytes), 0) FROM media_items",
-            [],
+            &format!("SELECT COALESCE(SUM(size_bytes), 0) FROM media_items WHERE {}", scope),
+            params![uid, adm],
             |r| r.get(0),
         )?;
 
@@ -416,9 +592,39 @@ impl Database {
     }
 
     pub fn user_count(&self) -> Result<i64> {
-        let conn = self.conn.lock().unwrap();
+        let conn = self.lock_conn()?;
         let count: i64 = conn.query_row("SELECT COUNT(*) FROM users", [], |r| r.get(0))?;
         Ok(count)
+    }
+
+    /// Atomically creates the first admin user only if zero users exist (prevents setup TOCTOU race).
+    pub fn create_initial_admin(
+        &self,
+        username: &str,
+        display_name: Option<&str>,
+        password_hash: &str,
+    ) -> Result<Option<UserInfo>> {
+        let mut conn = self.lock_conn()?;
+        let tx = conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
+        let count: i64 = tx.query_row("SELECT COUNT(*) FROM users", [], |r| r.get(0))?;
+        if count > 0 {
+            return Ok(None);
+        }
+        let id = Uuid::new_v4().to_string();
+        let now = Timestamp::now().to_string();
+        tx.execute(
+            "INSERT INTO users (id, username, display_name, password_hash, is_admin, created_at)
+             VALUES (?1, ?2, ?3, ?4, 1, ?5)",
+            params![id, username, display_name, password_hash, now],
+        )?;
+        tx.commit()?;
+        Ok(Some(UserInfo {
+            id,
+            username: username.to_string(),
+            display_name: display_name.map(|s| s.to_string()),
+            is_admin: true,
+            created_at: now,
+        }))
     }
 
     pub fn create_user(
@@ -429,8 +635,8 @@ impl Database {
         is_admin: bool,
     ) -> Result<UserInfo> {
         let id = Uuid::new_v4().to_string();
-        let now = Utc::now().to_rfc3339();
-        let conn = self.conn.lock().unwrap();
+        let now = Timestamp::now().to_string();
+        let conn = self.lock_conn()?;
         conn.execute(
             "INSERT INTO users (id, username, display_name, password_hash, is_admin, created_at)
              VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
@@ -456,7 +662,7 @@ impl Database {
         &self,
         username: &str,
     ) -> Result<Option<(UserInfo, String)>> {
-        let conn = self.conn.lock().unwrap();
+        let conn = self.lock_conn()?;
         let mut stmt = conn.prepare(
             "SELECT id, username, display_name, password_hash, is_admin, created_at
              FROM users WHERE username = ?1 LIMIT 1",
@@ -481,7 +687,7 @@ impl Database {
     }
 
     pub fn get_user_with_hash_by_id(&self, id: &str) -> Result<Option<(UserInfo, String)>> {
-        let conn = self.conn.lock().unwrap();
+        let conn = self.lock_conn()?;
         let mut stmt = conn.prepare(
             "SELECT id, username, display_name, password_hash, is_admin, created_at
              FROM users WHERE id = ?1 LIMIT 1",
@@ -506,7 +712,7 @@ impl Database {
     }
 
     pub fn list_users(&self) -> Result<Vec<UserInfo>> {
-        let conn = self.conn.lock().unwrap();
+        let conn = self.lock_conn()?;
         let mut stmt = conn.prepare(
             "SELECT id, username, display_name, is_admin, created_at FROM users ORDER BY created_at ASC",
         )?;
@@ -528,7 +734,7 @@ impl Database {
     }
 
     pub fn update_user_password(&self, user_id: &str, new_hash: &str) -> Result<bool> {
-        let conn = self.conn.lock().unwrap();
+        let conn = self.lock_conn()?;
         let affected = conn.execute(
             "UPDATE users SET password_hash = ?1 WHERE id = ?2",
             params![new_hash, user_id],
@@ -543,7 +749,7 @@ impl Database {
         new_hash: &str,
         is_admin: bool,
     ) -> Result<bool> {
-        let conn = self.conn.lock().unwrap();
+        let conn = self.lock_conn()?;
         let affected = conn.execute(
             "UPDATE users SET display_name = ?1, password_hash = ?2, is_admin = ?3 WHERE id = ?4",
             params![display_name, new_hash, is_admin as i32, user_id],
@@ -552,8 +758,9 @@ impl Database {
     }
 
     pub fn create_session(&self, token_hash: &str, user_id: &str, expires_at: &str) -> Result<()> {
-        let now = Utc::now().to_rfc3339();
-        let conn = self.conn.lock().unwrap();
+        let now = Timestamp::now().to_string();
+        let conn = self.lock_conn()?;
+        let _ = conn.execute("DELETE FROM sessions WHERE expires_at <= ?1", params![now]);
         conn.execute(
             "INSERT INTO sessions (token_hash, user_id, expires_at, created_at)
              VALUES (?1, ?2, ?3, ?4)",
@@ -563,8 +770,8 @@ impl Database {
     }
 
     pub fn get_user_by_session(&self, token_hash: &str) -> Result<Option<UserInfo>> {
-        let now = Utc::now().to_rfc3339();
-        let conn = self.conn.lock().unwrap();
+        let now = Timestamp::now().to_string();
+        let conn = self.lock_conn()?;
         let mut stmt = conn.prepare(
             "SELECT u.id, u.username, u.display_name, u.is_admin, u.created_at, s.expires_at
              FROM sessions s
@@ -602,13 +809,48 @@ impl Database {
     }
 
     pub fn delete_session(&self, token_hash: &str) -> Result<()> {
-        let conn = self.conn.lock().unwrap();
+        let conn = self.lock_conn()?;
         conn.execute(
             "DELETE FROM sessions WHERE token_hash = ?1",
             params![token_hash],
         )?;
         Ok(())
     }
+}
+
+fn ensure_column(conn: &Connection, table: &str, column: &str, col_def: &str) -> Result<()> {
+    let mut stmt = conn.prepare(&format!("PRAGMA table_info({})", table))?;
+    let mut rows = stmt.query([])?;
+    let mut exists = false;
+    while let Some(row) = rows.next()? {
+        let name: String = row.get(1)?;
+        if name == column {
+            exists = true;
+            break;
+        }
+    }
+    drop(rows);
+    drop(stmt);
+    if !exists {
+        conn.execute(
+            &format!("ALTER TABLE {} ADD COLUMN {} {}", table, column, col_def),
+            [],
+        )?;
+    }
+    Ok(())
+}
+
+fn escape_like(input: &str) -> String {
+    let mut out = String::with_capacity(input.len());
+    for ch in input.chars() {
+        match ch {
+            '\\' => out.push_str("\\\\"),
+            '%' => out.push_str("\\%"),
+            '_' => out.push_str("\\_"),
+            _ => out.push(ch),
+        }
+    }
+    out
 }
 
 fn row_to_media_item(row: &rusqlite::Row<'_>) -> rusqlite::Result<MediaItem> {
@@ -643,5 +885,6 @@ fn row_to_media_item(row: &rusqlite::Row<'_>) -> rusqlite::Result<MediaItem> {
         is_favorite: is_fav_int != 0,
         is_trashed: is_trash_int != 0,
         caption: row.get("caption")?,
+        owner_id: row.get("owner_id")?,
     })
 }

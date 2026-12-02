@@ -51,6 +51,8 @@ pub struct MediaItem {
     pub is_favorite: bool,
     pub is_trashed: bool,
     pub caption: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub owner_id: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -87,6 +89,13 @@ pub struct UpdateMediaRequest {
     pub is_favorite: Option<bool>,
     pub is_trashed: Option<bool>,
     pub caption: Option<String>,
+}
+
+#[derive(Debug, Deserialize)]
+pub struct BatchMediaRequest {
+    pub media_ids: Vec<String>,
+    pub is_favorite: Option<bool>,
+    pub is_trashed: Option<bool>,
 }
 
 #[derive(Debug, Deserialize)]

@@ -222,7 +222,9 @@ sudo systemctl enable --now lumina-media
 | `GET /api/system/specs` | Required | Hardware profile, runtime tuning, library stats, paths |
 | `GET /api/media` | Required | Paginated timeline (`limit`, `offset`, `kind`, `q`, `favorite`, `trashed`, `album_id`) |
 | `POST /api/media/upload` | Required | Streaming multipart upload |
-| `POST /api/media/scan` | Required | Trigger background scan of `media_dir` |
+| `POST /api/media/batch` | Required | Batch favorite/trash updates for multiple media IDs |
+| `POST /api/media/trash/empty` | Required | Permanently delete all trashed items accessible to user |
+| `POST /api/media/scan` | Admin | Trigger background scan of `media_dir` |
 | `GET, PATCH, DELETE /api/media/:id` | Required | Fetch metadata, favorite/trash/caption, or permanently delete |
 | `GET /api/media/:id/file` | Required | Original file stream with `Accept-Ranges` / `206 Partial Content` |
 | `GET /api/media/:id/thumb` | Required | Cached JPEG thumbnail |

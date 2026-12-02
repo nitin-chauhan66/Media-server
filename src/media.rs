@@ -1,7 +1,7 @@
 use crate::db::Database;
 use crate::models::{MediaItem, MediaKind};
 use anyhow::Result;
-use chrono::{DateTime, NaiveDateTime, Utc};
+use jiff::{civil::DateTime as CivilDateTime, tz::TimeZone, Timestamp};
 use exif::{In, Tag, Value};
 use image::codecs::jpeg::JpegEncoder;
 use image::imageops::FilterType;
@@ -25,6 +25,7 @@ pub struct MediaEngine {
     pub thumb_jpeg_quality: u8,
     pub ffmpeg_available: bool,
     pub thumb_semaphore: Arc<Semaphore>,
+    pub scan_lock: Arc<tokio::sync::Mutex<()>>,
 }
 
 #[derive(Default)]
@@ -62,6 +63,7 @@ impl MediaEngine {
             thumb_jpeg_quality: thumb_jpeg_quality.clamp(10, 100),
             ffmpeg_available,
             thumb_semaphore: Arc::new(Semaphore::new(thumb_concurrency.max(1))),
+            scan_lock: Arc::new(tokio::sync::Mutex::new(())),
         })
     }
 
@@ -79,7 +81,7 @@ impl MediaEngine {
         &self,
         temp_path: PathBuf,
         original_filename: String,
-        mime_hint: Option<String>,
+        owner_id: Option<String>,
     ) -> Result<MediaItem> {
         let ext = Path::new(&original_filename)
             .extension()
@@ -97,32 +99,51 @@ impl MediaEngine {
         })
         .await??;
 
-        // Deduplicate by SHA-256
-        if let Some(existing) = self.db.get_by_sha256(&sha256)? {
+        // Deduplicate by SHA-256 without blocking the Tokio async worker
+        let existing = tokio::task::spawn_blocking({
+            let db = self.db.clone();
+            let h = sha256.clone();
+            move || db.get_by_sha256(&h)
+        })
+        .await??;
+        if let Some(existing) = existing {
             let _ = tokio::fs::remove_file(&temp_path).await;
             return Ok(existing);
         }
 
         let safe_name = sanitize_filename(&original_filename);
-        let now = Utc::now();
-        let rel_dir = format!("{}/{}", now.format("%Y"), now.format("%m"));
+        let now = TimeZone::UTC.to_datetime(Timestamp::now());
+        let rel_dir = format!("{:04}/{:02}", now.year(), now.month());
         let dest_dir = self.media_dir.join(&rel_dir);
         tokio::fs::create_dir_all(&dest_dir).await?;
 
         let mut dest_name = safe_name.clone();
         let mut dest_path = dest_dir.join(&dest_name);
-        if dest_path.exists() {
+        if tokio::fs::try_exists(&dest_path).await.unwrap_or(false) {
             dest_name = format!("{}_{}", &sha256[..8], safe_name);
             dest_path = dest_dir.join(&dest_name);
+            if tokio::fs::try_exists(&dest_path).await.unwrap_or(false) {
+                dest_name = format!("{}_{}", Uuid::new_v4().simple(), safe_name);
+                dest_path = dest_dir.join(&dest_name);
+            }
         }
 
-        if let Err(_) = tokio::fs::rename(&temp_path, &dest_path).await {
-            tokio::fs::copy(&temp_path, &dest_path).await?;
+        if tokio::fs::rename(&temp_path, &dest_path).await.is_err() {
+            // Cross-device move (e.g. internal tmp -> USB3): stage to hidden dotfile first, then atomic rename
+            let staging_path = dest_dir.join(format!(".tmp_{}", Uuid::new_v4().simple()));
+            if let Err(e) = tokio::fs::copy(&temp_path, &staging_path).await {
+                let _ = tokio::fs::remove_file(&staging_path).await;
+                return Err(e.into());
+            }
+            if let Err(e) = tokio::fs::rename(&staging_path, &dest_path).await {
+                let _ = tokio::fs::remove_file(&staging_path).await;
+                return Err(e.into());
+            }
             let _ = tokio::fs::remove_file(&temp_path).await;
         }
 
         let rel_path = format!("{}/{}", rel_dir, dest_name);
-        self.index_file_at(dest_path, rel_path, safe_name, sha256, kind, mime_hint)
+        self.index_file_at(dest_path, rel_path, safe_name, sha256, kind, ext, owner_id)
             .await
     }
 
@@ -133,7 +154,13 @@ impl MediaEngine {
             .to_string_lossy()
             .replace('\\', "/");
 
-        if let Some(existing) = self.db.get_by_relative_path(&rel_path)? {
+        let existing_rel = tokio::task::spawn_blocking({
+            let db = self.db.clone();
+            let rp = rel_path.clone();
+            move || db.get_by_relative_path(&rp)
+        })
+        .await??;
+        if let Some(existing) = existing_rel {
             return Ok(Some(existing));
         }
 
@@ -153,7 +180,13 @@ impl MediaEngine {
         })
         .await??;
 
-        if let Some(existing) = self.db.get_by_sha256(&sha256)? {
+        let existing_sha = tokio::task::spawn_blocking({
+            let db = self.db.clone();
+            let h = sha256.clone();
+            move || db.get_by_sha256(&h)
+        })
+        .await??;
+        if let Some(existing) = existing_sha {
             return Ok(Some(existing));
         }
 
@@ -164,7 +197,7 @@ impl MediaEngine {
             .to_string();
 
         let item = self
-            .index_file_at(full_path, rel_path, filename, sha256, kind, None)
+            .index_file_at(full_path, rel_path, filename, sha256, kind, ext, None)
             .await?;
         Ok(Some(item))
     }
@@ -176,7 +209,8 @@ impl MediaEngine {
         filename: String,
         sha256: String,
         kind: MediaKind,
-        mime_hint: Option<String>,
+        ext: String,
+        owner_id: Option<String>,
     ) -> Result<MediaItem> {
         let _permit = self.thumb_semaphore.acquire().await?;
 
@@ -191,16 +225,12 @@ impl MediaEngine {
             let file_mtime = meta
                 .modified()
                 .ok()
-                .map(|t| DateTime::<Utc>::from(t).to_rfc3339())
-                .unwrap_or_else(|| Utc::now().to_rfc3339());
+                .and_then(|t| Timestamp::try_from(t).ok())
+                .unwrap_or_else(Timestamp::now)
+                .to_string();
 
-            let mime_type = mime_hint
-                .filter(|m| !m.is_empty() && m != "application/octet-stream")
-                .unwrap_or_else(|| {
-                    mime_guess::from_path(&full_path)
-                        .first_or_octet_stream()
-                        .to_string()
-                });
+            // Derive MIME strictly from validated media extension (prevents stored XSS via spoofed Content-Type)
+            let mime_type = mime_for_extension(&ext).to_string();
 
             let mut width: Option<i32> = None;
             let mut height: Option<i32> = None;
@@ -237,7 +267,7 @@ impl MediaEngine {
             }
 
             let taken_at = exif_meta.taken_at.unwrap_or(file_mtime);
-            let created_at = Utc::now().to_rfc3339();
+            let created_at = Timestamp::now().to_string();
 
             Ok(MediaItem {
                 id: Uuid::new_v4().to_string(),
@@ -265,16 +295,27 @@ impl MediaEngine {
                 is_favorite: false,
                 is_trashed: false,
                 caption: None,
+                owner_id,
             })
         })
         .await??;
 
-        self.db.insert_media(&item)?;
+        tokio::task::spawn_blocking({
+            let db = self.db.clone();
+            let it = item.clone();
+            move || db.insert_media(&it)
+        })
+        .await??;
         Ok(item)
     }
 
-    /// Walk `media_dir` and index any new media files.
+    /// Walk `media_dir` and index any new media files (coalesced via scan_lock).
     pub async fn scan_directory(&self) -> Result<usize> {
+        let Ok(_guard) = self.scan_lock.try_lock() else {
+            debug!("Directory scan already in progress, skipping duplicate trigger");
+            return Ok(0);
+        };
+
         let dir = self.media_dir.clone();
         let files: Vec<PathBuf> = tokio::task::spawn_blocking(move || {
             WalkDir::new(&dir)
@@ -297,8 +338,6 @@ impl MediaEngine {
         for path in files {
             match self.index_existing_file(path.clone()).await {
                 Ok(Some(_)) => {
-                    // Only count newly inserted? index_existing_file returns Some for existing too,
-                    // which is fine for debug logging.
                     indexed += 1;
                 }
                 Ok(None) => {}
@@ -309,6 +348,23 @@ impl MediaEngine {
         }
         info!("Directory scan complete ({} media files checked)", indexed);
         Ok(indexed)
+    }
+}
+
+pub fn mime_for_extension(ext: &str) -> &'static str {
+    match ext.to_lowercase().as_str() {
+        "jpg" | "jpeg" => "image/jpeg",
+        "png" => "image/png",
+        "webp" => "image/webp",
+        "gif" => "image/gif",
+        "bmp" => "image/bmp",
+        "tif" | "tiff" => "image/tiff",
+        "mp4" | "m4v" => "video/mp4",
+        "mov" => "video/quicktime",
+        "mkv" => "video/x-matroska",
+        "webm" => "video/webm",
+        "avi" => "video/x-msvideo",
+        _ => "application/octet-stream",
     }
 }
 
@@ -426,10 +482,11 @@ fn clean_exif_str(s: &str) -> String {
 
 fn parse_exif_datetime(s: &str) -> Option<String> {
     let cleaned = clean_exif_str(s);
-    NaiveDateTime::parse_from_str(&cleaned, "%Y-%m-%d %H:%M:%S")
-        .or_else(|_| NaiveDateTime::parse_from_str(&cleaned, "%Y:%m:%d %H:%M:%S"))
+    CivilDateTime::strptime("%Y-%m-%d %H:%M:%S", &cleaned)
+        .or_else(|_| CivilDateTime::strptime("%Y:%m:%d %H:%M:%S", &cleaned))
+        .and_then(|dt| TimeZone::UTC.to_timestamp(dt))
         .ok()
-        .map(|dt| DateTime::<Utc>::from_naive_utc_and_offset(dt, Utc).to_rfc3339())
+        .map(|ts| ts.to_string())
 }
 
 fn parse_gps_coord(

@@ -1,30 +1,82 @@
 use crate::auth::{
-    self, extract_token_from_headers, generate_session_token, hash_password_with_memory,
+    extract_token_from_headers, generate_session_token, hash_password_with_memory,
     hash_session_token, verify_password, AuthUser, SESSION_COOKIE_NAME,
 };
 use crate::db::Database;
 use crate::hardware::DeviceProfile;
 use crate::media::MediaEngine;
 use crate::models::{
-    AlbumItemsRequest, ChangePasswordRequest, CreateAlbumRequest, CreateUserRequest, LoginRequest,
-    MediaQuery, SetupRequest, UpdateMediaRequest,
+    AlbumItemsRequest, BatchMediaRequest, ChangePasswordRequest, CreateAlbumRequest,
+    CreateUserRequest, LoginRequest, MediaQuery, SetupRequest, UpdateMediaRequest,
 };
 use axum::{
     body::Body,
     extract::{DefaultBodyLimit, Multipart, Path, Query, State},
-    http::{header, HeaderMap, StatusCode},
+    http::{header, HeaderMap, HeaderValue, Method, StatusCode},
     response::{Html, IntoResponse, Response},
     routing::{delete, get, post},
     Json, Router,
 };
-use chrono::{Duration, Utc};
+use jiff::{SignedDuration, Timestamp};
+use image::codecs::png::PngEncoder;
+use image::{ColorType, ImageEncoder, Rgba, RgbaImage};
 use serde_json::json;
+use std::collections::HashMap;
 use std::path::PathBuf;
-use std::sync::Arc;
+use std::sync::{Arc, Mutex, OnceLock};
+use std::time::{Duration as StdDuration, Instant};
 use tokio::io::{AsyncReadExt, AsyncSeekExt, AsyncWriteExt, SeekFrom};
 use tokio_util::io::ReaderStream;
-use tower_http::cors::CorsLayer;
+use tower_http::cors::{AllowOrigin, CorsLayer};
 use uuid::Uuid;
+
+const MAX_LOGIN_FAILURES: usize = 10;
+const LOGIN_WINDOW: StdDuration = StdDuration::from_secs(300);
+
+#[derive(Default)]
+pub struct LoginRateLimiter {
+    attempts: Mutex<HashMap<String, Vec<Instant>>>,
+}
+
+impl LoginRateLimiter {
+    pub fn check_limited(&self, key: &str) -> Option<u64> {
+        let now = Instant::now();
+        let mut map = self.attempts.lock().ok()?;
+        let entries = map.entry(key.to_string()).or_default();
+        entries.retain(|t| now.duration_since(*t) < LOGIN_WINDOW);
+        if entries.len() >= MAX_LOGIN_FAILURES {
+            let oldest = entries.first().copied().unwrap_or(now);
+            let wait = LOGIN_WINDOW
+                .saturating_sub(now.duration_since(oldest))
+                .as_secs()
+                .max(1);
+            Some(wait)
+        } else {
+            None
+        }
+    }
+
+    pub fn record_failure(&self, key: &str) {
+        let now = Instant::now();
+        if let Ok(mut map) = self.attempts.lock() {
+            let entries = map.entry(key.to_string()).or_default();
+            entries.retain(|t| now.duration_since(*t) < LOGIN_WINDOW);
+            entries.push(now);
+            if map.len() > 4096 {
+                map.retain(|_, v| {
+                    v.retain(|t| now.duration_since(*t) < LOGIN_WINDOW);
+                    !v.is_empty()
+                });
+            }
+        }
+    }
+
+    pub fn clear(&self, key: &str) {
+        if let Ok(mut map) = self.attempts.lock() {
+            map.remove(key);
+        }
+    }
+}
 
 #[derive(Clone)]
 pub struct AppState {
@@ -36,12 +88,25 @@ pub struct AppState {
     pub argon2_memory_kib: u32,
     pub max_upload_bytes: usize,
     pub config_path: Option<PathBuf>,
+    pub cors_allowed_origins: Vec<String>,
+    pub login_limiter: Arc<LoginRateLimiter>,
 }
 
 pub fn build_router(state: Arc<AppState>) -> Router {
     let max_upload = state.max_upload_bytes;
-    Router::new()
+    let allowed_origins: Vec<HeaderValue> = state
+        .cors_allowed_origins
+        .iter()
+        .filter_map(|o| HeaderValue::from_str(o.trim()).ok())
+        .collect();
+
+    let router = Router::new()
         .route("/", get(serve_ui))
+        .route("/manifest.webmanifest", get(serve_manifest))
+        .route("/sw.js", get(serve_sw))
+        .route("/icons/icon.svg", get(serve_icon_svg))
+        .route("/icons/icon-192.png", get(serve_icon_192))
+        .route("/icons/icon-512.png", get(serve_icon_512))
         .route("/api/health", get(health_check))
         // Authentication routes
         .route("/api/auth/status", get(auth_status))
@@ -58,6 +123,8 @@ pub fn build_router(state: Arc<AppState>) -> Router {
             "/api/media/upload",
             post(upload_media).layer(DefaultBodyLimit::max(max_upload)),
         )
+        .route("/api/media/batch", post(batch_update_media))
+        .route("/api/media/trash/empty", post(empty_trash))
         .route("/api/media/scan", post(scan_media))
         .route(
             "/api/media/:id",
@@ -68,23 +135,212 @@ pub fn build_router(state: Arc<AppState>) -> Router {
         .route("/api/albums", get(list_albums).post(create_album))
         .route("/api/albums/:id", delete(delete_album))
         .route("/api/albums/:id/items", post(add_album_items))
-        .route("/api/albums/:id/items/:media_id", delete(remove_album_item))
-        .layer(CorsLayer::permissive())
-        .with_state(state)
+        .route(
+            "/api/albums/:id/items/:media_id",
+            delete(remove_album_item),
+        );
+
+    let router = if allowed_origins.is_empty() {
+        router
+    } else {
+        router.layer(
+            CorsLayer::new()
+                .allow_origin(AllowOrigin::list(allowed_origins))
+                .allow_methods([Method::GET, Method::POST, Method::PATCH, Method::DELETE])
+                .allow_headers([header::AUTHORIZATION, header::CONTENT_TYPE])
+                .allow_credentials(true),
+        )
+    };
+
+    router.with_state(state)
 }
 
 async fn serve_ui() -> Html<&'static str> {
     Html(include_str!("ui/index.html"))
 }
 
+async fn serve_manifest() -> Response {
+    let manifest = json!({
+        "id": "/",
+        "name": "Lumina Photos",
+        "short_name": "Lumina",
+        "description": "Self-hosted Google Photos-like media server",
+        "start_url": "/",
+        "scope": "/",
+        "display": "standalone",
+        "theme_color": "#0b57d0",
+        "background_color": "#f8fafd",
+        "icons": [
+            {
+                "src": "/icons/icon-192.png",
+                "sizes": "192x192",
+                "type": "image/png",
+                "purpose": "any maskable"
+            },
+            {
+                "src": "/icons/icon-512.png",
+                "sizes": "512x512",
+                "type": "image/png",
+                "purpose": "any maskable"
+            },
+            {
+                "src": "/icons/icon.svg",
+                "sizes": "any",
+                "type": "image/svg+xml"
+            }
+        ]
+    });
+    Response::builder()
+        .status(StatusCode::OK)
+        .header(
+            header::CONTENT_TYPE,
+            "application/manifest+json; charset=utf-8",
+        )
+        .header(header::CACHE_CONTROL, "public, max-age=3600")
+        .body(Body::from(manifest.to_string()))
+        .unwrap()
+}
+
+async fn serve_sw() -> Response {
+    const SW_JS: &str = r#"const CACHE_NAME = "lumina-shell-v2";
+const SHELL_URLS = ["/", "/manifest.webmanifest", "/icons/icon-192.png", "/icons/icon.svg"];
+
+self.addEventListener("install", (event) => {
+  event.waitUntil(
+    caches.open(CACHE_NAME).then((cache) => cache.addAll(SHELL_URLS)).then(() => self.skipWaiting())
+  );
+});
+
+self.addEventListener("activate", (event) => {
+  event.waitUntil(
+    caches.keys().then((keys) =>
+      Promise.all(keys.filter((k) => k !== CACHE_NAME).map((k) => caches.delete(k)))
+    ).then(() => self.clients.claim())
+  );
+});
+
+self.addEventListener("fetch", (event) => {
+  const url = new URL(event.request.url);
+  if (event.request.method !== "GET" || url.origin !== self.location.origin) return;
+  if (url.pathname.startsWith("/api/")) return;
+
+  event.respondWith(
+    fetch(event.request)
+      .then((res) => {
+        if (res.ok) {
+          const copy = res.clone();
+          caches.open(CACHE_NAME).then((c) => c.put(event.request, copy));
+        }
+        return res;
+      })
+      .catch(() => caches.match(event.request))
+  );
+});
+"#;
+    Response::builder()
+        .status(StatusCode::OK)
+        .header(header::CONTENT_TYPE, "application/javascript; charset=utf-8")
+        .header(header::CACHE_CONTROL, "no-cache")
+        .body(Body::from(SW_JS))
+        .unwrap()
+}
+
+async fn serve_icon_svg() -> Response {
+    const SVG: &str = r##"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" fill="none"><rect width="24" height="24" rx="6" fill="#ffffff"/><path d="M12 3a4.5 4.5 0 0 1 4.5 4.5V12H12V3z" fill="#EA4335"/><path d="M21 12a4.5 4.5 0 0 1-4.5 4.5H12V12h9z" fill="#FBBC04"/><path d="M12 21a4.5 4.5 0 0 1-4.5-4.5V12H12v9z" fill="#34A853"/><path d="M3 12a4.5 4.5 0 0 1 4.5-4.5H12V12H3z" fill="#4285F4"/></svg>"##;
+    Response::builder()
+        .status(StatusCode::OK)
+        .header(header::CONTENT_TYPE, "image/svg+xml; charset=utf-8")
+        .header(header::CACHE_CONTROL, "public, max-age=86400")
+        .body(Body::from(SVG))
+        .unwrap()
+}
+
+async fn serve_icon_192() -> Response {
+    static ICON: OnceLock<Vec<u8>> = OnceLock::new();
+    let bytes = ICON.get_or_init(|| render_pinwheel_png(192));
+    Response::builder()
+        .status(StatusCode::OK)
+        .header(header::CONTENT_TYPE, "image/png")
+        .header(header::CACHE_CONTROL, "public, max-age=86400")
+        .body(Body::from(bytes.clone()))
+        .unwrap()
+}
+
+async fn serve_icon_512() -> Response {
+    static ICON: OnceLock<Vec<u8>> = OnceLock::new();
+    let bytes = ICON.get_or_init(|| render_pinwheel_png(512));
+    Response::builder()
+        .status(StatusCode::OK)
+        .header(header::CONTENT_TYPE, "image/png")
+        .header(header::CACHE_CONTROL, "public, max-age=86400")
+        .body(Body::from(bytes.clone()))
+        .unwrap()
+}
+
+fn render_pinwheel_png(size: u32) -> Vec<u8> {
+    let mut img = RgbaImage::from_pixel(size, size, Rgba([248, 250, 253, 255]));
+    let s = size as f32;
+    let cx = s * 0.5;
+    let cy = s * 0.5;
+    let r = s * 0.19;
+
+    let petals: [(f32, f32, [u8; 4], fn(f32, f32) -> bool); 4] = [
+        (cx, cy - r, [234, 67, 53, 255], |dx, _dy| dx >= 0.0),
+        (cx + r, cy, [251, 188, 4, 255], |_dx, dy| dy >= 0.0),
+        (cx, cy + r, [52, 168, 83, 255], |dx, _dy| dx <= 0.0),
+        (cx - r, cy, [66, 133, 244, 255], |_dx, dy| dy <= 0.0),
+    ];
+
+    for y in 0..size {
+        for x in 0..size {
+            let px = x as f32 + 0.5;
+            let py = y as f32 + 0.5;
+            for &(pcx, pcy, col, half) in &petals {
+                let dx = px - pcx;
+                let dy = py - pcy;
+                if half(dx, dy) && (dx * dx + dy * dy) <= r * r {
+                    img.put_pixel(x, y, Rgba(col));
+                }
+            }
+        }
+    }
+
+    let mut out = Vec::new();
+    let encoder = PngEncoder::new(&mut out);
+    let _ = encoder.write_image(img.as_raw(), size, size, ColorType::Rgba8.into());
+    out
+}
+
 async fn health_check() -> impl IntoResponse {
     Json(json!({ "status": "ok", "service": "lumina-media" }))
 }
 
-fn build_session_cookie(raw_token: &str, max_age_secs: i64) -> String {
+fn is_https_request(headers: &HeaderMap) -> bool {
+    if let Some(proto) = headers
+        .get("x-forwarded-proto")
+        .and_then(|v| v.to_str().ok())
+    {
+        if proto.trim().eq_ignore_ascii_case("https") {
+            return true;
+        }
+    }
+    if let Some(fwd) = headers.get("forwarded").and_then(|v| v.to_str().ok()) {
+        if fwd.to_ascii_lowercase().contains("proto=https") {
+            return true;
+        }
+    }
+    false
+}
+
+fn build_session_cookie(headers: &HeaderMap, raw_token: &str, max_age_secs: i64) -> String {
+    let secure = if is_https_request(headers) {
+        "; Secure"
+    } else {
+        ""
+    };
     format!(
-        "{}={}; HttpOnly; Path=/; SameSite=Lax; Max-Age={}",
-        SESSION_COOKIE_NAME, raw_token, max_age_secs
+        "{}={}; HttpOnly; Path=/; SameSite=Lax; Max-Age={}{}",
+        SESSION_COOKIE_NAME, raw_token, max_age_secs, secure
     )
 }
 
@@ -100,7 +356,8 @@ async fn auth_status(
     if let Some(raw_token) = extract_token_from_headers(&headers) {
         let token_hash = hash_session_token(&raw_token);
         let db = state.db.clone();
-        current_user = tokio::task::spawn_blocking(move || db.get_user_by_session(&token_hash)).await??;
+        current_user =
+            tokio::task::spawn_blocking(move || db.get_user_by_session(&token_hash)).await??;
     }
 
     Ok(Json(json!({
@@ -112,13 +369,14 @@ async fn auth_status(
 
 async fn auth_setup(
     State(state): State<Arc<AppState>>,
+    headers: HeaderMap,
     Json(req): Json<SetupRequest>,
 ) -> Result<Response, AppError> {
     let username = req.username.trim().to_string();
-    if username.len() < 3 {
+    if username.len() < 3 || username.chars().any(|c| c.is_control()) {
         return Ok((
             StatusCode::BAD_REQUEST,
-            Json(json!({ "error": "Username must be at least 3 characters" })),
+            Json(json!({ "error": "Username must be at least 3 valid characters" })),
         )
             .into_response());
     }
@@ -126,16 +384,6 @@ async fn auth_setup(
         return Ok((
             StatusCode::BAD_REQUEST,
             Json(json!({ "error": "Password must be at least 6 characters" })),
-        )
-            .into_response());
-    }
-
-    let db = state.db.clone();
-    let count = tokio::task::spawn_blocking(move || db.user_count()).await??;
-    if count > 0 {
-        return Ok((
-            StatusCode::FORBIDDEN,
-            Json(json!({ "error": "Initial setup already completed" })),
         )
             .into_response());
     }
@@ -149,18 +397,30 @@ async fn auth_setup(
     let db = state.db.clone();
     let mem_kib = state.argon2_memory_kib;
     let ttl_secs = state.session_ttl_secs;
-    let (user, raw_token) = tokio::task::spawn_blocking(move || -> anyhow::Result<_> {
+
+    // Atomically enforce single initial admin inside BEGIN IMMEDIATE transaction
+    let created = tokio::task::spawn_blocking(move || -> anyhow::Result<Option<_>> {
         let hash = hash_password_with_memory(&password, mem_kib)?;
-        let user = db.create_user(&username, display_name.as_deref(), &hash, true)?;
+        let Some(user) = db.create_initial_admin(&username, display_name.as_deref(), &hash)? else {
+            return Ok(None);
+        };
         let raw_token = generate_session_token();
         let token_hash = hash_session_token(&raw_token);
-        let expires_at = (Utc::now() + Duration::seconds(ttl_secs)).to_rfc3339();
+        let expires_at = (Timestamp::now() + SignedDuration::from_secs(ttl_secs)).to_string();
         db.create_session(&token_hash, &user.id, &expires_at)?;
-        Ok((user, raw_token))
+        Ok(Some((user, raw_token)))
     })
     .await??;
 
-    let cookie = build_session_cookie(&raw_token, ttl_secs);
+    let Some((user, raw_token)) = created else {
+        return Ok((
+            StatusCode::FORBIDDEN,
+            Json(json!({ "error": "Initial setup already completed" })),
+        )
+            .into_response());
+    };
+
+    let cookie = build_session_cookie(&headers, &raw_token, ttl_secs);
     Ok(Response::builder()
         .status(StatusCode::CREATED)
         .header(header::SET_COOKIE, cookie)
@@ -171,8 +431,20 @@ async fn auth_setup(
         .unwrap())
 }
 
+fn rate_limit_key(headers: &HeaderMap, username: &str) -> String {
+    let client_ip = headers
+        .get("x-forwarded-for")
+        .or_else(|| headers.get("x-real-ip"))
+        .and_then(|v| v.to_str().ok())
+        .and_then(|s| s.split(',').next())
+        .map(|s| s.trim())
+        .unwrap_or("direct");
+    format!("{}:{}", client_ip, username.to_lowercase())
+}
+
 async fn auth_login(
     State(state): State<Arc<AppState>>,
+    headers: HeaderMap,
     Json(req): Json<LoginRequest>,
 ) -> Result<Response, AppError> {
     let username = req.username.trim().to_string();
@@ -183,6 +455,19 @@ async fn auth_login(
             Json(json!({ "error": "Username and password are required" })),
         )
             .into_response());
+    }
+
+    let key = rate_limit_key(&headers, &username);
+    if let Some(wait_secs) = state.login_limiter.check_limited(&key) {
+        return Ok(Response::builder()
+            .status(StatusCode::TOO_MANY_REQUESTS)
+            .header(header::RETRY_AFTER, wait_secs.to_string())
+            .header(header::CONTENT_TYPE, "application/json")
+            .body(Body::from(
+                json!({ "error": format!("Too many failed login attempts. Try again in {}s.", wait_secs) })
+                    .to_string(),
+            ))
+            .unwrap());
     }
 
     let db = state.db.clone();
@@ -196,13 +481,14 @@ async fn auth_login(
         }
         let raw_token = generate_session_token();
         let token_hash = hash_session_token(&raw_token);
-        let expires_at = (Utc::now() + Duration::seconds(ttl_secs)).to_rfc3339();
+        let expires_at = (Timestamp::now() + SignedDuration::from_secs(ttl_secs)).to_string();
         db.create_session(&token_hash, &user.id, &expires_at)?;
         Ok(Some((user, raw_token)))
     })
     .await??;
 
     let Some((user, raw_token)) = result else {
+        state.login_limiter.record_failure(&key);
         return Ok((
             StatusCode::UNAUTHORIZED,
             Json(json!({ "error": "Invalid username or password" })),
@@ -210,7 +496,8 @@ async fn auth_login(
             .into_response());
     };
 
-    let cookie = build_session_cookie(&raw_token, ttl_secs);
+    state.login_limiter.clear(&key);
+    let cookie = build_session_cookie(&headers, &raw_token, ttl_secs);
     Ok(Response::builder()
         .status(StatusCode::OK)
         .header(header::SET_COOKIE, cookie)
@@ -231,13 +518,10 @@ async fn auth_logout(
         let _ = tokio::task::spawn_blocking(move || db.delete_session(&token_hash)).await;
     }
 
-    let expired_cookie = format!(
-        "{}=; HttpOnly; Path=/; SameSite=Lax; Max-Age=0",
-        auth::SESSION_COOKIE_NAME
-    );
+    let cookie = build_session_cookie(&headers, "", 0);
     Ok(Response::builder()
         .status(StatusCode::OK)
-        .header(header::SET_COOKIE, expired_cookie)
+        .header(header::SET_COOKIE, cookie)
         .header(header::CONTENT_TYPE, "application/json")
         .body(Body::from(json!({ "logged_out": true }).to_string()))
         .unwrap())
@@ -314,10 +598,10 @@ async fn create_user(
             .into_response());
     }
     let username = req.username.trim().to_string();
-    if username.len() < 3 || req.password.len() < 6 {
+    if username.len() < 3 || username.chars().any(|c| c.is_control()) || req.password.len() < 6 {
         return Ok((
             StatusCode::BAD_REQUEST,
-            Json(json!({ "error": "Username (>=3 chars) and password (>=6 chars) required" })),
+            Json(json!({ "error": "Username (>=3 valid chars) and password (>=6 chars) required" })),
         )
             .into_response());
     }
@@ -346,10 +630,10 @@ async fn create_user(
 
 async fn system_specs(
     State(state): State<Arc<AppState>>,
-    _auth: AuthUser,
+    AuthUser(user): AuthUser,
 ) -> Result<impl IntoResponse, AppError> {
     let db = state.db.clone();
-    let stats = tokio::task::spawn_blocking(move || db.get_stats()).await??;
+    let stats = tokio::task::spawn_blocking(move || db.get_stats_for_user(&user)).await??;
     Ok(Json(json!({
         "device": state.device_profile,
         "library": stats,
@@ -364,21 +648,21 @@ async fn system_specs(
 
 async fn list_media(
     State(state): State<Arc<AppState>>,
-    _auth: AuthUser,
+    AuthUser(user): AuthUser,
     Query(query): Query<MediaQuery>,
 ) -> Result<impl IntoResponse, AppError> {
     let db = state.db.clone();
-    let res = tokio::task::spawn_blocking(move || db.list_media(&query)).await??;
+    let res = tokio::task::spawn_blocking(move || db.list_media_for_user(&query, &user)).await??;
     Ok(Json(res))
 }
 
 async fn get_media(
     State(state): State<Arc<AppState>>,
-    _auth: AuthUser,
+    AuthUser(user): AuthUser,
     Path(id): Path<String>,
 ) -> Result<impl IntoResponse, AppError> {
     let db = state.db.clone();
-    let item = tokio::task::spawn_blocking(move || db.get_media(&id)).await??;
+    let item = tokio::task::spawn_blocking(move || db.get_media_for_user(&id, &user)).await??;
     match item {
         Some(m) => Ok(Json(m).into_response()),
         None => Ok((StatusCode::NOT_FOUND, Json(json!({ "error": "Not found" }))).into_response()),
@@ -387,27 +671,42 @@ async fn get_media(
 
 async fn update_media(
     State(state): State<Arc<AppState>>,
-    _auth: AuthUser,
+    AuthUser(user): AuthUser,
     Path(id): Path<String>,
     Json(req): Json<UpdateMediaRequest>,
 ) -> Result<impl IntoResponse, AppError> {
     let db = state.db.clone();
-    let item = tokio::task::spawn_blocking(move || db.update_media(&id, &req)).await??;
+    let item =
+        tokio::task::spawn_blocking(move || db.update_media_for_user(&id, &req, &user)).await??;
     match item {
         Some(m) => Ok(Json(m).into_response()),
         None => Ok((StatusCode::NOT_FOUND, Json(json!({ "error": "Not found" }))).into_response()),
     }
 }
 
+async fn batch_update_media(
+    State(state): State<Arc<AppState>>,
+    AuthUser(user): AuthUser,
+    Json(req): Json<BatchMediaRequest>,
+) -> Result<impl IntoResponse, AppError> {
+    let db = state.db.clone();
+    let updated = tokio::task::spawn_blocking(move || {
+        db.batch_update_media_for_user(&req.media_ids, req.is_favorite, req.is_trashed, &user)
+    })
+    .await??;
+    Ok(Json(json!({ "updated": updated })))
+}
+
 async fn delete_media(
     State(state): State<Arc<AppState>>,
-    _auth: AuthUser,
+    AuthUser(user): AuthUser,
     Path(id): Path<String>,
 ) -> Result<impl IntoResponse, AppError> {
     let db = state.db.clone();
     let existing = tokio::task::spawn_blocking({
         let id = id.clone();
-        move || db.get_media(&id)
+        let u = user.clone();
+        move || db.get_media_for_user(&id, &u)
     })
     .await??;
 
@@ -419,17 +718,33 @@ async fn delete_media(
     let thumb_path = state.media.thumb_path(&item.sha256);
 
     let db = state.db.clone();
-    tokio::task::spawn_blocking(move || db.delete_media(&id)).await??;
+    let deleted =
+        tokio::task::spawn_blocking(move || db.delete_media_for_user(&id, &user)).await??;
+    if deleted {
+        let _ = tokio::fs::remove_file(orig_path).await;
+        let _ = tokio::fs::remove_file(thumb_path).await;
+    }
 
-    let _ = tokio::fs::remove_file(orig_path).await;
-    let _ = tokio::fs::remove_file(thumb_path).await;
+    Ok(Json(json!({ "deleted": deleted })).into_response())
+}
 
-    Ok(Json(json!({ "deleted": true })).into_response())
+async fn empty_trash(
+    State(state): State<Arc<AppState>>,
+    AuthUser(user): AuthUser,
+) -> Result<impl IntoResponse, AppError> {
+    let db = state.db.clone();
+    let removed = tokio::task::spawn_blocking(move || db.empty_trash_for_user(&user)).await??;
+    let count = removed.len();
+    for (rel_path, sha256) in removed {
+        let _ = tokio::fs::remove_file(state.media.original_path(&rel_path)).await;
+        let _ = tokio::fs::remove_file(state.media.thumb_path(&sha256)).await;
+    }
+    Ok(Json(json!({ "deleted_count": count })))
 }
 
 async fn upload_media(
     State(state): State<Arc<AppState>>,
-    _auth: AuthUser,
+    AuthUser(user): AuthUser,
     mut multipart: Multipart,
 ) -> Result<impl IntoResponse, AppError> {
     tokio::fs::create_dir_all(&state.temp_dir).await?;
@@ -445,30 +760,42 @@ async fn upload_media(
             .file_name()
             .map(|s| s.to_string())
             .unwrap_or_else(|| format!("upload_{}.bin", Uuid::new_v4()));
-        let content_type = field.content_type().map(|s| s.to_string());
 
         let temp_path = state.temp_dir.join(format!("{}.part", Uuid::new_v4()));
         let mut file = tokio::fs::File::create(&temp_path).await?;
-        let mut write_err = None;
+        let mut stream_err: Option<String> = None;
 
-        while let Ok(Some(chunk)) = field.chunk().await {
-            if let Err(e) = file.write_all(&chunk).await {
-                write_err = Some(e);
-                break;
+        loop {
+            match field.chunk().await {
+                Ok(Some(chunk)) => {
+                    if let Err(e) = file.write_all(&chunk).await {
+                        stream_err = Some(e.to_string());
+                        break;
+                    }
+                }
+                Ok(None) => break,
+                Err(e) => {
+                    stream_err = Some(format!("Upload stream interrupted: {}", e));
+                    break;
+                }
             }
         }
-        file.flush().await?;
+        if let Err(e) = file.flush().await {
+            if stream_err.is_none() {
+                stream_err = Some(e.to_string());
+            }
+        }
         drop(file);
 
-        if let Some(e) = write_err {
+        if let Some(err_msg) = stream_err {
             let _ = tokio::fs::remove_file(&temp_path).await;
-            errors.push(format!("{}: {}", filename, e));
+            errors.push(format!("{}: {}", filename, err_msg));
             continue;
         }
 
         match state
             .media
-            .ingest_uploaded_file(temp_path.clone(), filename.clone(), content_type)
+            .ingest_uploaded_file(temp_path.clone(), filename.clone(), Some(user.id.clone()))
             .await
         {
             Ok(item) => uploaded.push(item),
@@ -479,8 +806,14 @@ async fn upload_media(
         }
     }
 
+    let status = if uploaded.is_empty() && !errors.is_empty() {
+        StatusCode::BAD_REQUEST
+    } else {
+        StatusCode::CREATED
+    };
+
     Ok((
-        StatusCode::CREATED,
+        status,
         Json(json!({
             "uploaded": uploaded,
             "errors": errors,
@@ -490,22 +823,29 @@ async fn upload_media(
 
 async fn scan_media(
     State(state): State<Arc<AppState>>,
-    _auth: AuthUser,
+    AuthUser(user): AuthUser,
 ) -> Result<impl IntoResponse, AppError> {
+    if !user.is_admin {
+        return Ok((
+            StatusCode::FORBIDDEN,
+            Json(json!({ "error": "Admin privileges required" })),
+        )
+            .into_response());
+    }
     let media = state.media.clone();
     tokio::spawn(async move {
         let _ = media.scan_directory().await;
     });
-    Ok(Json(json!({ "scanning": true })))
+    Ok(Json(json!({ "scanning": true })).into_response())
 }
 
 async fn serve_thumbnail(
     State(state): State<Arc<AppState>>,
-    _auth: AuthUser,
+    AuthUser(user): AuthUser,
     Path(id): Path<String>,
 ) -> Result<Response, AppError> {
     let db = state.db.clone();
-    let item = tokio::task::spawn_blocking(move || db.get_media(&id)).await??;
+    let item = tokio::task::spawn_blocking(move || db.get_media_for_user(&id, &user)).await??;
     let Some(item) = item else {
         return Ok(StatusCode::NOT_FOUND.into_response());
     };
@@ -524,6 +864,7 @@ async fn serve_thumbnail(
     Ok(Response::builder()
         .status(StatusCode::OK)
         .header(header::CONTENT_TYPE, "image/jpeg")
+        .header(header::X_CONTENT_TYPE_OPTIONS, "nosniff")
         .header(header::CACHE_CONTROL, "private, max-age=31536000, immutable")
         .body(body)
         .unwrap())
@@ -531,12 +872,12 @@ async fn serve_thumbnail(
 
 async fn stream_media_file(
     State(state): State<Arc<AppState>>,
-    _auth: AuthUser,
+    AuthUser(user): AuthUser,
     Path(id): Path<String>,
     headers: HeaderMap,
 ) -> Result<Response, AppError> {
     let db = state.db.clone();
-    let item = tokio::task::spawn_blocking(move || db.get_media(&id)).await??;
+    let item = tokio::task::spawn_blocking(move || db.get_media_for_user(&id, &user)).await??;
     let Some(item) = item else {
         return Ok(StatusCode::NOT_FOUND.into_response());
     };
@@ -561,6 +902,7 @@ async fn stream_media_file(
             return Ok(Response::builder()
                 .status(StatusCode::PARTIAL_CONTENT)
                 .header(header::CONTENT_TYPE, item.mime_type)
+                .header(header::X_CONTENT_TYPE_OPTIONS, "nosniff")
                 .header(header::ACCEPT_RANGES, "bytes")
                 .header(header::CONTENT_LENGTH, length.to_string())
                 .header(
@@ -585,6 +927,7 @@ async fn stream_media_file(
     Ok(Response::builder()
         .status(StatusCode::OK)
         .header(header::CONTENT_TYPE, item.mime_type)
+        .header(header::X_CONTENT_TYPE_OPTIONS, "nosniff")
         .header(header::ACCEPT_RANGES, "bytes")
         .header(header::CONTENT_LENGTH, file_size.to_string())
         .header(header::CACHE_CONTROL, "private, max-age=86400")
@@ -627,16 +970,16 @@ fn parse_byte_range(header_val: &str, total_size: u64) -> Option<(u64, u64)> {
 
 async fn list_albums(
     State(state): State<Arc<AppState>>,
-    _auth: AuthUser,
+    AuthUser(user): AuthUser,
 ) -> Result<impl IntoResponse, AppError> {
     let db = state.db.clone();
-    let albums = tokio::task::spawn_blocking(move || db.list_albums()).await??;
+    let albums = tokio::task::spawn_blocking(move || db.list_albums_for_user(&user)).await??;
     Ok(Json(albums))
 }
 
 async fn create_album(
     State(state): State<Arc<AppState>>,
-    _auth: AuthUser,
+    AuthUser(user): AuthUser,
     Json(req): Json<CreateAlbumRequest>,
 ) -> Result<impl IntoResponse, AppError> {
     let name = req.name.trim().to_string();
@@ -648,42 +991,51 @@ async fn create_album(
             .into_response());
     }
     let db = state.db.clone();
-    let album =
-        tokio::task::spawn_blocking(move || db.create_album(&name, req.description.as_deref()))
-            .await??;
+    let album = tokio::task::spawn_blocking(move || {
+        db.create_album_for_user(&name, req.description.as_deref(), &user.id)
+    })
+    .await??;
     Ok((StatusCode::CREATED, Json(album)).into_response())
 }
 
 async fn delete_album(
     State(state): State<Arc<AppState>>,
-    _auth: AuthUser,
+    AuthUser(user): AuthUser,
     Path(id): Path<String>,
 ) -> Result<impl IntoResponse, AppError> {
     let db = state.db.clone();
-    let deleted = tokio::task::spawn_blocking(move || db.delete_album(&id)).await??;
+    let deleted =
+        tokio::task::spawn_blocking(move || db.delete_album_for_user(&id, &user)).await??;
     Ok(Json(json!({ "deleted": deleted })))
 }
 
 async fn add_album_items(
     State(state): State<Arc<AppState>>,
-    _auth: AuthUser,
+    AuthUser(user): AuthUser,
     Path(id): Path<String>,
     Json(req): Json<AlbumItemsRequest>,
 ) -> Result<impl IntoResponse, AppError> {
     let db = state.db.clone();
-    let added =
-        tokio::task::spawn_blocking(move || db.add_items_to_album(&id, &req.media_ids)).await??;
-    Ok(Json(json!({ "added": added })))
+    let res = tokio::task::spawn_blocking(move || {
+        db.add_items_to_album_for_user(&id, &req.media_ids, &user)
+    })
+    .await??;
+    match res {
+        Some(added) => Ok(Json(json!({ "added": added })).into_response()),
+        None => Ok((StatusCode::NOT_FOUND, Json(json!({ "error": "Album not found" }))).into_response()),
+    }
 }
 
 async fn remove_album_item(
     State(state): State<Arc<AppState>>,
-    _auth: AuthUser,
+    AuthUser(user): AuthUser,
     Path((id, media_id)): Path<(String, String)>,
 ) -> Result<impl IntoResponse, AppError> {
     let db = state.db.clone();
-    let removed =
-        tokio::task::spawn_blocking(move || db.remove_item_from_album(&id, &media_id)).await??;
+    let removed = tokio::task::spawn_blocking(move || {
+        db.remove_item_from_album_for_user(&id, &media_id, &user)
+    })
+    .await??;
     Ok(Json(json!({ "removed": removed })))
 }
 
