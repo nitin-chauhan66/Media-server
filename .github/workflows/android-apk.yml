@@ -5,12 +5,10 @@ on:
     branches: [main, master, feat/mobile-app]
     paths:
       - "mobile/**"
-      - ".github/workflows/android-apk.yml"
   pull_request:
     branches: [main, master]
     paths:
       - "mobile/**"
-      - ".github/workflows/android-apk.yml"
   workflow_dispatch:
     inputs:
       build_type:
