@@ -1,0 +1,148 @@
+use serde::{Deserialize, Serialize};
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum MediaKind {
+    Photo,
+    Video,
+}
+
+impl MediaKind {
+    pub fn as_str(&self) -> &'static str {
+        match self {
+            MediaKind::Photo => "photo",
+            MediaKind::Video => "video",
+        }
+    }
+
+    pub fn from_str(s: &str) -> Self {
+        if s.eq_ignore_ascii_case("video") {
+            MediaKind::Video
+        } else {
+            MediaKind::Photo
+        }
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct MediaItem {
+    pub id: String,
+    pub sha256: String,
+    pub filename: String,
+    pub relative_path: String,
+    pub mime_type: String,
+    pub kind: MediaKind,
+    pub size_bytes: i64,
+    pub width: Option<i32>,
+    pub height: Option<i32>,
+    pub duration_secs: Option<f64>,
+    pub taken_at: String,
+    pub created_at: String,
+    pub camera_make: Option<String>,
+    pub camera_model: Option<String>,
+    pub lens: Option<String>,
+    pub iso: Option<i32>,
+    pub aperture: Option<String>,
+    pub shutter_speed: Option<String>,
+    pub focal_length: Option<String>,
+    pub gps_lat: Option<f64>,
+    pub gps_lon: Option<f64>,
+    pub has_thumb: bool,
+    pub is_favorite: bool,
+    pub is_trashed: bool,
+    pub caption: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct Album {
+    pub id: String,
+    pub name: String,
+    pub description: Option<String>,
+    pub cover_media_id: Option<String>,
+    pub item_count: i64,
+    pub created_at: String,
+}
+
+#[derive(Debug, Deserialize)]
+pub struct MediaQuery {
+    pub limit: Option<i64>,
+    pub offset: Option<i64>,
+    pub kind: Option<String>,
+    pub q: Option<String>,
+    pub favorite: Option<bool>,
+    pub trashed: Option<bool>,
+    pub album_id: Option<String>,
+}
+
+#[derive(Debug, Serialize)]
+pub struct PagedMediaResponse {
+    pub items: Vec<MediaItem>,
+    pub total: i64,
+    pub limit: i64,
+    pub offset: i64,
+}
+
+#[derive(Debug, Deserialize)]
+pub struct UpdateMediaRequest {
+    pub is_favorite: Option<bool>,
+    pub is_trashed: Option<bool>,
+    pub caption: Option<String>,
+}
+
+#[derive(Debug, Deserialize)]
+pub struct CreateAlbumRequest {
+    pub name: String,
+    pub description: Option<String>,
+}
+
+#[derive(Debug, Deserialize)]
+pub struct AlbumItemsRequest {
+    pub media_ids: Vec<String>,
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct LibraryStats {
+    pub total_items: i64,
+    pub total_photos: i64,
+    pub total_videos: i64,
+    pub total_favorites: i64,
+    pub total_trashed: i64,
+    pub total_albums: i64,
+    pub total_size_bytes: i64,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct UserInfo {
+    pub id: String,
+    pub username: String,
+    pub display_name: Option<String>,
+    pub is_admin: bool,
+    pub created_at: String,
+}
+
+#[derive(Debug, Deserialize)]
+pub struct LoginRequest {
+    pub username: String,
+    pub password: String,
+}
+
+#[derive(Debug, Deserialize)]
+pub struct SetupRequest {
+    pub username: String,
+    pub password: String,
+    pub display_name: Option<String>,
+}
+
+#[derive(Debug, Deserialize)]
+pub struct CreateUserRequest {
+    pub username: String,
+    pub password: String,
+    pub display_name: Option<String>,
+    pub is_admin: Option<bool>,
+}
+
+#[derive(Debug, Deserialize)]
+pub struct ChangePasswordRequest {
+    pub current_password: String,
+    pub new_password: String,
+}

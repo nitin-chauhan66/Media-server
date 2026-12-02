@@ -1,0 +1,2248 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1.0">
+<meta name="color-scheme" content="light dark">
+<script>
+try {
+  const stored = localStorage.getItem("color-scheme");
+  if (stored === "light" || stored === "dark") {
+    document.querySelector('meta[name="color-scheme"]').content = stored;
+  }
+} catch (_) {}
+</script>
+<title>Lumina Photos</title>
+<style>
+  :root {
+    color-scheme: light dark;
+
+    /* Raw palette tokens */
+    --bg-light: #f8fafd;
+    --bg-dark: #131314;
+    --surface-light: #ffffff;
+    --surface-dark: #131314;
+    --surface-low-light: #f3f6fc;
+    --surface-low-dark: #1b1b1d;
+    --surface-med-light: #edf2fa;
+    --surface-med-dark: #1e1f22;
+    --surface-high-light: #e1e8f5;
+    --surface-high-dark: #282a2e;
+    --on-surface-light: #1f1f1f;
+    --on-surface-dark: #e3e3e3;
+    --on-variant-light: #444746;
+    --on-variant-dark: #c4c7c5;
+    --primary-light: #0b57d0;
+    --primary-dark: #a8c7fa;
+    --on-primary-light: #ffffff;
+    --on-primary-dark: #062e6f;
+    --primary-cont-light: #d3e3fd;
+    --primary-cont-dark: #0842a0;
+    --on-primary-cont-light: #041e49;
+    --on-primary-cont-dark: #d3e3fd;
+    --secondary-cont-light: #c2e7ff;
+    --secondary-cont-dark: #004a77;
+    --on-secondary-cont-light: #001d35;
+    --on-secondary-cont-dark: #c2e7ff;
+    --outline-light: #747775;
+    --outline-dark: #8e918f;
+    --outline-var-light: #c4c7c5;
+    --outline-var-dark: #444746;
+    --error-light: #b3261e;
+    --error-dark: #f2b8b5;
+    --error-cont-light: #f9dedc;
+    --error-cont-dark: #8c1d18;
+    --on-error-cont-light: #410e0b;
+    --on-error-cont-dark: #f9dedc;
+    --valid-light: #188038;
+    --valid-dark: #81c995;
+    --scroll-track-light: #eef2f7;
+    --scroll-track-dark: #1e1f22;
+    --scroll-thumb-light: #747775;
+    --scroll-thumb-dark: #8e918f;
+
+    /* Default (Light) tokens with fallback */
+    --md-sys-color-background: var(--bg-light);
+    --md-sys-color-surface: var(--surface-light);
+    --md-sys-color-surface-container-low: var(--surface-low-light);
+    --md-sys-color-surface-container: var(--surface-med-light);
+    --md-sys-color-surface-container-high: var(--surface-high-light);
+    --md-sys-color-on-surface: var(--on-surface-light);
+    --md-sys-color-on-surface-variant: var(--on-variant-light);
+    --md-sys-color-primary: var(--primary-light);
+    --md-sys-color-on-primary: var(--on-primary-light);
+    --md-sys-color-primary-container: var(--primary-cont-light);
+    --md-sys-color-on-primary-container: var(--on-primary-cont-light);
+    --md-sys-color-secondary-container: var(--secondary-cont-light);
+    --md-sys-color-on-secondary-container: var(--on-secondary-cont-light);
+    --md-sys-color-outline: var(--outline-light);
+    --md-sys-color-outline-variant: var(--outline-var-light);
+    --md-sys-color-error: var(--error-light);
+    --md-sys-color-error-container: var(--error-cont-light);
+    --md-sys-color-on-error-container: var(--on-error-cont-light);
+    --md-sys-color-valid: var(--valid-light);
+    --md-sys-color-star: #fbbc04;
+    --scrollbar-track: var(--scroll-track-light);
+    --scrollbar-thumb: var(--scroll-thumb-light);
+
+    --md-sys-elevation-1: 0 1px 2px rgba(0,0,0,0.12), 0 1px 3px 1px rgba(0,0,0,0.06);
+    --md-sys-elevation-2: 0 2px 6px 2px rgba(0,0,0,0.10), 0 1px 2px rgba(0,0,0,0.14);
+    --md-sys-elevation-3: 0 4px 12px 3px rgba(0,0,0,0.12), 0 2px 4px rgba(0,0,0,0.16);
+    --md-motion-standard: cubic-bezier(0.2, 0, 0, 1);
+
+    /* Fallback for browsers without light-dark() */
+    @media (prefers-color-scheme: dark) {
+      --md-sys-color-background: var(--bg-dark);
+      --md-sys-color-surface: var(--surface-dark);
+      --md-sys-color-surface-container-low: var(--surface-low-dark);
+      --md-sys-color-surface-container: var(--surface-med-dark);
+      --md-sys-color-surface-container-high: var(--surface-high-dark);
+      --md-sys-color-on-surface: var(--on-surface-dark);
+      --md-sys-color-on-surface-variant: var(--on-variant-dark);
+      --md-sys-color-primary: var(--primary-dark);
+      --md-sys-color-on-primary: var(--on-primary-dark);
+      --md-sys-color-primary-container: var(--primary-cont-dark);
+      --md-sys-color-on-primary-container: var(--on-primary-cont-dark);
+      --md-sys-color-secondary-container: var(--secondary-cont-dark);
+      --md-sys-color-on-secondary-container: var(--on-secondary-cont-dark);
+      --md-sys-color-outline: var(--outline-dark);
+      --md-sys-color-outline-variant: var(--outline-var-dark);
+      --md-sys-color-error: var(--error-dark);
+      --md-sys-color-error-container: var(--error-cont-dark);
+      --md-sys-color-on-error-container: var(--on-error-cont-dark);
+      --md-sys-color-valid: var(--valid-dark);
+      --scrollbar-track: var(--scroll-track-dark);
+      --scrollbar-thumb: var(--scroll-thumb-dark);
+    }
+
+    /* Map <meta name="color-scheme"> back to CSS color-scheme */
+    &:has(> head > meta[name="color-scheme"][content="dark"]) {
+      color-scheme: dark;
+    }
+    &:has(> head > meta[name="color-scheme"][content="light"]) {
+      color-scheme: light;
+    }
+
+    /* Modern light-dark() tokens when supported */
+    @supports (color: light-dark(white, black)) {
+      --md-sys-color-background: light-dark(var(--bg-light), var(--bg-dark));
+      --md-sys-color-surface: light-dark(var(--surface-light), var(--surface-dark));
+      --md-sys-color-surface-container-low: light-dark(var(--surface-low-light), var(--surface-low-dark));
+      --md-sys-color-surface-container: light-dark(var(--surface-med-light), var(--surface-med-dark));
+      --md-sys-color-surface-container-high: light-dark(var(--surface-high-light), var(--surface-high-dark));
+      --md-sys-color-on-surface: light-dark(var(--on-surface-light), var(--on-surface-dark));
+      --md-sys-color-on-surface-variant: light-dark(var(--on-variant-light), var(--on-variant-dark));
+      --md-sys-color-primary: light-dark(var(--primary-light), var(--primary-dark));
+      --md-sys-color-on-primary: light-dark(var(--on-primary-light), var(--on-primary-dark));
+      --md-sys-color-primary-container: light-dark(var(--primary-cont-light), var(--primary-cont-dark));
+      --md-sys-color-on-primary-container: light-dark(var(--on-primary-cont-light), var(--on-primary-cont-dark));
+      --md-sys-color-secondary-container: light-dark(var(--secondary-cont-light), var(--secondary-cont-dark));
+      --md-sys-color-on-secondary-container: light-dark(var(--on-secondary-cont-light), var(--on-secondary-cont-dark));
+      --md-sys-color-outline: light-dark(var(--outline-light), var(--outline-dark));
+      --md-sys-color-outline-variant: light-dark(var(--outline-var-light), var(--outline-var-dark));
+      --md-sys-color-error: light-dark(var(--error-light), var(--error-dark));
+      --md-sys-color-error-container: light-dark(var(--error-cont-light), var(--error-cont-dark));
+      --md-sys-color-on-error-container: light-dark(var(--on-error-cont-light), var(--on-error-cont-dark));
+      --md-sys-color-valid: light-dark(var(--valid-light), var(--valid-dark));
+      --scrollbar-track: light-dark(var(--scroll-track-light), var(--scroll-track-dark));
+      --scrollbar-thumb: light-dark(var(--scroll-thumb-light), var(--scroll-thumb-dark));
+    }
+
+    accent-color: var(--md-sys-color-primary);
+    scrollbar-color: var(--scrollbar-thumb) var(--scrollbar-track);
+  }
+
+  @supports not (scrollbar-color: auto) {
+    .scroller { scrollbar-width: auto; }
+    .scroller::-webkit-scrollbar { width: 10px; height: 10px; }
+    .scroller::-webkit-scrollbar-thumb { background: var(--scrollbar-thumb); border-radius: 5px; }
+    .scroller::-webkit-scrollbar-track { background: var(--scrollbar-track); }
+  }
+
+  * { box-sizing: border-box; margin: 0; padding: 0; }
+  body {
+    font-family: "Google Sans", "Roboto", -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif;
+    background: var(--md-sys-color-background);
+    color: var(--md-sys-color-on-surface);
+    height: 100dvh;
+    display: flex;
+    flex-direction: column;
+    overflow: hidden;
+    -webkit-font-smoothing: antialiased;
+  }
+
+  .visually-hidden:where(:not(:focus-within, :active)) {
+    position: absolute !important;
+    clip-path: inset(50%) !important;
+    overflow: hidden !important;
+    width: 1px !important;
+    height: 1px !important;
+    margin: -1px !important;
+    padding: 0 !important;
+    border: 0 !important;
+    white-space: nowrap !important;
+  }
+
+  .icon { width: 20px; height: 20px; fill: currentColor; flex-shrink: 0; }
+  .icon-lg { width: 24px; height: 24px; }
+
+  button, input { font-family: inherit; }
+  button:focus-visible, input:focus-visible, a:focus-visible {
+    outline: 2px solid var(--md-sys-color-primary);
+    outline-offset: 2px;
+  }
+
+  /* Native Dialog Rules (Modern Web Guidance) */
+  dialog:modal {
+    overscroll-behavior: contain;
+    margin: auto;
+    border: 1px solid var(--md-sys-color-outline-variant);
+    background: var(--md-sys-color-surface-container-low);
+    color: var(--md-sys-color-on-surface);
+    border-radius: 28px;
+    padding: 24px;
+    width: min(440px, calc(100vw - 32px));
+    max-height: calc(100dvh - 32px);
+    box-shadow: var(--md-sys-elevation-3);
+  }
+  dialog::backdrop {
+    overflow: hidden;
+    overscroll-behavior: contain;
+    background: rgba(0, 0, 0, 0.5);
+    backdrop-filter: blur(2px);
+  }
+
+  /* Theme toggle icon branching without JS class reliance */
+  .theme-icon-dark { display: inline-flex; }
+  .theme-icon-light { display: none; }
+  @media (prefers-color-scheme: dark) {
+    :root:not(:has(> head > meta[name="color-scheme"][content="light"])) .theme-icon-dark { display: none; }
+    :root:not(:has(> head > meta[name="color-scheme"][content="light"])) .theme-icon-light { display: inline-flex; }
+  }
+  :root:has(> head > meta[name="color-scheme"][content="dark"]) .theme-icon-dark { display: none; }
+  :root:has(> head > meta[name="color-scheme"][content="dark"]) .theme-icon-light { display: inline-flex; }
+
+  /* Auth View */
+  .auth-shell {
+    position: fixed;
+    inset: 0;
+    background: var(--md-sys-color-surface-container-low);
+    display: none;
+    align-items: center;
+    justify-content: center;
+    padding: 20px;
+    z-index: 500;
+    overflow-y: auto;
+  }
+  .auth-shell.active { display: flex; }
+  .auth-card {
+    width: 100%;
+    max-width: 420px;
+    background: var(--md-sys-color-surface);
+    border-radius: 28px;
+    padding: 36px 32px 32px;
+    box-shadow: var(--md-sys-elevation-2);
+    border: 1px solid var(--md-sys-color-outline-variant);
+  }
+  .auth-logo {
+    display: flex;
+    align-items: center;
+    gap: 12px;
+    margin-bottom: 20px;
+  }
+  .auth-logo svg { width: 36px; height: 36px; }
+  .auth-logo span { font-size: 22px; font-weight: 500; letter-spacing: -0.2px; }
+  .auth-title { font-size: 24px; font-weight: 400; margin-bottom: 6px; }
+  .auth-subtitle { font-size: 14px; color: var(--md-sys-color-on-surface-variant); margin-bottom: 24px; line-height: 1.45; }
+
+  /* Form Fields & :user-invalid / :user-valid */
+  .m3-field { position: relative; margin-bottom: 16px; }
+  .m3-field label {
+    display: block;
+    font-size: 13px;
+    font-weight: 500;
+    color: var(--md-sys-color-on-surface-variant);
+    margin-bottom: 4px;
+  }
+  .field-hint {
+    display: block;
+    font-size: 12px;
+    color: var(--md-sys-color-on-surface-variant);
+    margin-bottom: 6px;
+  }
+  .m3-input-wrap { position: relative; display: flex; align-items: center; }
+  .m3-input {
+    width: 100%;
+    height: 48px;
+    border-radius: 12px;
+    border: 1px solid var(--md-sys-color-outline);
+    background: transparent;
+    color: var(--md-sys-color-on-surface);
+    padding: 0 14px;
+    font-size: 15px;
+    transition: border-color 150ms;
+  }
+  .m3-input:focus {
+    outline: none;
+    border-color: var(--md-sys-color-primary);
+    box-shadow: inset 0 0 0 1px var(--md-sys-color-primary);
+  }
+  .m3-input.has-trailing { padding-right: 44px; }
+  .m3-input-trailing {
+    position: absolute;
+    right: 6px;
+    background: transparent;
+    border: none;
+    color: var(--md-sys-color-on-surface-variant);
+    width: 36px;
+    height: 36px;
+    border-radius: 50%;
+    cursor: pointer;
+    display: flex;
+    align-items: center;
+    justify-content: center;
+  }
+  .m3-input-trailing:hover { background: var(--md-sys-color-surface-container-high); }
+
+  .error-msg {
+    display: none;
+    color: var(--md-sys-color-error);
+    font-size: 12px;
+    margin-top: 6px;
+  }
+  .m3-input:is(:user-invalid, .user-invalid-fallback) {
+    border-color: var(--md-sys-color-error);
+    background-color: color-mix(in srgb, var(--md-sys-color-error-container) 35%, transparent);
+  }
+  .m3-field:has(:is(:user-invalid, .user-invalid-fallback)) .error-msg {
+    display: block;
+  }
+  .m3-input:is(:user-valid, .user-valid-fallback) {
+    border-color: var(--md-sys-color-valid);
+  }
+
+  .auth-error {
+    display: none;
+    background: var(--md-sys-color-error-container);
+    color: var(--md-sys-color-on-error-container);
+    padding: 10px 14px;
+    border-radius: 12px;
+    font-size: 13px;
+    margin-bottom: 16px;
+  }
+  .auth-error.visible { display: block; }
+
+  /* M3 Buttons */
+  .btn {
+    height: 40px;
+    padding: 0 18px;
+    border-radius: 20px;
+    border: 1px solid var(--md-sys-color-outline-variant);
+    background: transparent;
+    color: var(--md-sys-color-on-surface);
+    font-size: 14px;
+    font-weight: 500;
+    cursor: pointer;
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+    gap: 8px;
+    transition: background 150ms var(--md-motion-standard), box-shadow 150ms;
+  }
+  .btn:hover { background: var(--md-sys-color-surface-container-high); }
+  .btn-filled {
+    background: var(--md-sys-color-primary);
+    color: var(--md-sys-color-on-primary);
+    border-color: transparent;
+  }
+  .btn-filled:hover {
+    background: var(--md-sys-color-primary);
+    box-shadow: var(--md-sys-elevation-1);
+    filter: brightness(1.06);
+  }
+  .btn-tonal {
+    background: var(--md-sys-color-secondary-container);
+    color: var(--md-sys-color-on-secondary-container);
+    border-color: transparent;
+  }
+  .btn-tonal:hover { filter: brightness(0.96); background: var(--md-sys-color-secondary-container); }
+  .btn-icon {
+    width: 40px;
+    height: 40px;
+    padding: 0;
+    border-radius: 50%;
+    border: none;
+    background: transparent;
+    color: var(--md-sys-color-on-surface-variant);
+  }
+  .btn-icon:hover { background: var(--md-sys-color-surface-container-high); color: var(--md-sys-color-on-surface); }
+
+  /* App Shell */
+  .app-shell { display: none; flex-direction: column; height: 100dvh; }
+  .app-shell.active { display: flex; }
+
+  header {
+    height: 64px;
+    padding: 0 16px;
+    display: flex;
+    align-items: center;
+    gap: 16px;
+    background: var(--md-sys-color-surface);
+    flex-shrink: 0;
+    z-index: 20;
+    position: relative;
+  }
+  .upload-progress {
+    position: absolute;
+    left: 0; right: 0; bottom: 0;
+    height: 3px;
+    background: var(--md-sys-color-surface-container);
+    overflow: hidden;
+    display: none;
+  }
+  .upload-progress.active { display: block; }
+  .upload-progress-bar {
+    height: 100%;
+    width: 35%;
+    background: var(--md-sys-color-primary);
+    animation: indeterminate 1.3s infinite ease-in-out;
+  }
+  @keyframes indeterminate {
+    0% { transform: translateX(-100%); }
+    100% { transform: translateX(350%); }
+  }
+
+  .brand {
+    display: flex;
+    align-items: center;
+    gap: 10px;
+    font-size: 20px;
+    font-weight: 500;
+    min-width: 220px;
+    cursor: pointer;
+    color: var(--md-sys-color-on-surface);
+    background: none;
+    border: none;
+    padding: 4px 8px;
+    border-radius: 12px;
+  }
+  .brand svg { width: 28px; height: 28px; }
+
+  .search-wrap {
+    flex: 1;
+    max-width: 680px;
+    position: relative;
+    display: flex;
+    align-items: center;
+  }
+  .search-wrap input {
+    width: 100%;
+    height: 46px;
+    border-radius: 28px;
+    border: 1px solid transparent;
+    background: var(--md-sys-color-surface-container);
+    color: var(--md-sys-color-on-surface);
+    padding: 0 20px 0 46px;
+    font-size: 15px;
+    transition: background 150ms, box-shadow 150ms;
+  }
+  .search-wrap input:focus {
+    outline: none;
+    background: var(--md-sys-color-surface);
+    border-color: var(--md-sys-color-outline-variant);
+    box-shadow: var(--md-sys-elevation-1);
+  }
+  .search-icon {
+    position: absolute;
+    left: 16px;
+    color: var(--md-sys-color-on-surface-variant);
+    pointer-events: none;
+    display: flex;
+  }
+  .top-actions {
+    display: flex;
+    align-items: center;
+    gap: 8px;
+    margin-left: auto;
+  }
+
+  .avatar-btn {
+    height: 38px;
+    padding: 0 12px 0 5px;
+    border-radius: 20px;
+    border: 1px solid var(--md-sys-color-outline-variant);
+    background: var(--md-sys-color-surface-container-low);
+    color: var(--md-sys-color-on-surface);
+    display: inline-flex;
+    align-items: center;
+    gap: 8px;
+    font-size: 13px;
+    font-weight: 500;
+    cursor: pointer;
+  }
+  .avatar-btn:hover, .avatar-btn[aria-expanded="true"] {
+    background: var(--md-sys-color-surface-container-high);
+  }
+  .avatar-circle {
+    width: 28px;
+    height: 28px;
+    border-radius: 50%;
+    background: var(--md-sys-color-primary);
+    color: var(--md-sys-color-on-primary);
+    display: flex;
+    align-items: center;
+    justify-content: center;
+    font-weight: 600;
+    font-size: 13px;
+    text-transform: uppercase;
+  }
+
+  /* Native Popover Menu (Modern Web Guidance) */
+  @supports not selector(:popover-open) {
+    [popover]:not(.\:popover-open) { display: none; }
+  }
+  #accountMenu {
+    width: 260px;
+    background: var(--md-sys-color-surface-container-low);
+    border: 1px solid var(--md-sys-color-outline-variant);
+    border-radius: 20px;
+    box-shadow: var(--md-sys-elevation-3);
+    padding: 8px;
+    color: var(--md-sys-color-on-surface);
+    margin: 0;
+  }
+  @supports (position-area: block-end) {
+    #accountMenu {
+      position-area: block-end span-inline-start;
+      position-try-fallbacks: flip-block, flip-inline, flip-block flip-inline;
+      inset: auto;
+      margin-top: 6px;
+    }
+  }
+  @supports not (position-area: block-end) {
+    #accountMenu {
+      position: fixed;
+      inset: auto;
+      margin: 0;
+    }
+  }
+  @media (prefers-reduced-motion: no-preference) {
+    #accountMenu {
+      opacity: 0;
+      transition: opacity, display, overlay;
+      transition-duration: .15s;
+      transition-behavior: allow-discrete;
+    }
+    #accountMenu:is(:popover-open, .\:popover-open) {
+      opacity: 1;
+      transition-duration: .1s;
+    }
+    @starting-style {
+      #accountMenu:popover-open { opacity: 0; }
+    }
+  }
+
+  .menu-header {
+    padding: 10px 12px;
+    border-bottom: 1px solid var(--md-sys-color-outline-variant);
+    margin-bottom: 6px;
+  }
+  .menu-header strong { display: block; font-size: 14px; }
+  .menu-header span { font-size: 12px; color: var(--md-sys-color-on-surface-variant); }
+  [focusgroup~="menu"] > button {
+    width: 100%;
+    border: none;
+    background: transparent;
+    color: var(--md-sys-color-on-surface);
+    padding: 10px 12px;
+    border-radius: 12px;
+    display: flex;
+    align-items: center;
+    gap: 10px;
+    font-size: 14px;
+    cursor: pointer;
+    text-align: left;
+  }
+  [focusgroup~="menu"] > button:hover,
+  [focusgroup~="menu"] > button:focus-visible {
+    background: var(--md-sys-color-surface-container-high);
+  }
+
+  /* Layout */
+  .app-body { display: flex; flex: 1; overflow: hidden; }
+  aside {
+    width: 256px;
+    padding: 12px;
+    display: flex;
+    flex-direction: column;
+    background: var(--md-sys-color-surface);
+    overflow-y: auto;
+    flex-shrink: 0;
+  }
+  .nav-item {
+    display: flex;
+    align-items: center;
+    gap: 14px;
+    height: 48px;
+    padding: 0 18px;
+    border-radius: 24px;
+    cursor: pointer;
+    font-size: 14px;
+    font-weight: 500;
+    color: var(--md-sys-color-on-surface-variant);
+    background: transparent;
+    border: none;
+    width: 100%;
+    text-align: left;
+    transition: background 140ms var(--md-motion-standard), color 140ms;
+    margin-bottom: 2px;
+  }
+  .nav-item:hover {
+    background: var(--md-sys-color-surface-container);
+    color: var(--md-sys-color-on-surface);
+  }
+  .nav-item.active {
+    background: var(--md-sys-color-secondary-container);
+    color: var(--md-sys-color-on-secondary-container);
+  }
+  .nav-divider {
+    height: 1px;
+    background: var(--md-sys-color-outline-variant);
+    margin: 10px 14px;
+    opacity: 0.6;
+  }
+  .nav-section {
+    font-size: 11px;
+    font-weight: 600;
+    text-transform: uppercase;
+    letter-spacing: 0.7px;
+    color: var(--md-sys-color-on-surface-variant);
+    padding: 6px 18px;
+  }
+  .storage-box {
+    margin-top: auto;
+    padding: 14px 16px;
+    border-radius: 20px;
+    background: var(--md-sys-color-surface-container-low);
+    border: 1px solid var(--md-sys-color-outline-variant);
+    font-size: 12px;
+  }
+  .storage-bar {
+    height: 6px;
+    border-radius: 3px;
+    background: var(--md-sys-color-surface-container-high);
+    margin: 10px 0 8px;
+    overflow: hidden;
+  }
+  .storage-bar-fill {
+    height: 100%;
+    background: var(--md-sys-color-primary);
+    border-radius: 3px;
+    width: 0%;
+    transition: width 300ms var(--md-motion-standard);
+  }
+  .specs-pill {
+    margin-top: 8px;
+    padding-top: 8px;
+    border-top: 1px solid var(--md-sys-color-outline-variant);
+    color: var(--md-sys-color-on-surface-variant);
+    line-height: 1.5;
+  }
+
+  /* Main Surface */
+  main {
+    flex: 1;
+    overflow-y: auto;
+    padding: 20px 28px 72px;
+    background: var(--md-sys-color-surface);
+    border-top-left-radius: 24px;
+    position: relative;
+  }
+  .toolbar {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    margin-bottom: 18px;
+    min-height: 40px;
+    gap: 12px;
+  }
+  .toolbar h1 { font-size: 24px; font-weight: 400; letter-spacing: -0.2px; }
+  .selection-bar {
+    display: none;
+    align-items: center;
+    flex-wrap: wrap;
+    gap: 10px;
+    background: var(--md-sys-color-primary-container);
+    color: var(--md-sys-color-on-primary-container);
+    padding: 8px 16px;
+    border-radius: 20px;
+    margin-bottom: 18px;
+    box-shadow: var(--md-sys-elevation-1);
+  }
+  .selection-bar.visible { display: flex; }
+
+  /* Justified Timeline + Deferred Off-Screen Rendering */
+  .date-group { margin-bottom: 28px; }
+  .date-group.deferred-group {
+    content-visibility: auto;
+    contain-intrinsic-size: auto none auto 280px;
+  }
+  .date-header {
+    font-size: 14px;
+    font-weight: 500;
+    color: var(--md-sys-color-on-surface);
+    margin-bottom: 10px;
+    position: sticky;
+    top: -20px;
+    background: var(--md-sys-color-surface);
+    padding: 8px 0;
+    z-index: 5;
+  }
+  .justified-grid { display: flex; flex-wrap: wrap; gap: 6px; }
+  .justified-grid::after { content: ""; flex-grow: 999999; }
+  .media-card {
+    position: relative;
+    height: 210px;
+    flex-grow: var(--ratio, 1);
+    flex-basis: calc(var(--ratio, 1) * 210px);
+    max-width: 100%;
+    background: var(--md-sys-color-surface-container);
+    border-radius: 8px;
+    overflow: hidden;
+    cursor: pointer;
+    user-select: none;
+    transition: border-radius 180ms var(--md-motion-standard);
+  }
+  .media-card img {
+    width: 100%;
+    height: 100%;
+    object-fit: cover;
+    display: block;
+    transition: transform 220ms var(--md-motion-standard);
+  }
+  .media-card:hover img { transform: scale(1.025); }
+  .media-card.selected {
+    outline: 3px solid var(--md-sys-color-primary);
+    outline-offset: -3px;
+    border-radius: 14px;
+  }
+  .media-card.selected img { transform: scale(0.92); border-radius: 10px; }
+  .media-card.vt-active img { view-transition-name: lightbox-hero; }
+  #lbMediaWrap.vt-active img, #lbMediaWrap.vt-active video { view-transition-name: lightbox-hero; }
+
+  ::view-transition-old(lightbox-hero),
+  ::view-transition-new(lightbox-hero) {
+    height: 100%;
+  }
+  @media (prefers-reduced-motion: reduce) {
+    ::view-transition-group(*),
+    ::view-transition-old(*),
+    ::view-transition-new(*) {
+      animation: none !important;
+    }
+  }
+
+  .card-overlay {
+    position: absolute;
+    inset: 0;
+    background: linear-gradient(to bottom, rgba(0,0,0,0.42) 0%, transparent 38%, transparent 72%, rgba(0,0,0,0.35) 100%);
+    opacity: 0;
+    transition: opacity 150ms;
+    display: flex;
+    flex-direction: column;
+    justify-content: space-between;
+    padding: 10px;
+  }
+  .media-card:hover .card-overlay,
+  .media-card.selected .card-overlay,
+  .media-card:focus-within .card-overlay { opacity: 1; }
+  .card-top { display: flex; justify-content: space-between; align-items: center; }
+  .check-circle {
+    width: 24px;
+    height: 24px;
+    border-radius: 50%;
+    border: 2px solid #fff;
+    background: rgba(0,0,0,0.28);
+    display: flex;
+    align-items: center;
+    justify-content: center;
+    color: transparent;
+    cursor: pointer;
+    transition: background 140ms, border-color 140ms;
+  }
+  .media-card.selected .check-circle {
+    background: var(--md-sys-color-primary);
+    border-color: var(--md-sys-color-primary);
+    color: var(--md-sys-color-on-primary);
+  }
+  .fav-btn {
+    background: none;
+    border: none;
+    color: #fff;
+    cursor: pointer;
+    display: flex;
+    align-items: center;
+    justify-content: center;
+    width: 28px;
+    height: 28px;
+    border-radius: 50%;
+    filter: drop-shadow(0 1px 2px rgba(0,0,0,0.6));
+  }
+  .fav-btn:hover { background: rgba(255,255,255,0.18); }
+  .fav-btn.active { color: var(--md-sys-color-star); }
+  .video-badge {
+    position: absolute;
+    top: 10px;
+    right: 10px;
+    background: rgba(0,0,0,0.68);
+    color: #fff;
+    font-size: 11px;
+    font-weight: 500;
+    padding: 3px 8px;
+    border-radius: 12px;
+    display: flex;
+    align-items: center;
+    gap: 4px;
+    pointer-events: none;
+    backdrop-filter: blur(4px);
+  }
+  .video-placeholder {
+    width: 100%; height: 100%;
+    display: flex; flex-direction: column; align-items: center; justify-content: center;
+    color: var(--md-sys-color-on-surface-variant);
+    gap: 8px; font-size: 12px; padding: 16px; text-align: center;
+  }
+
+  /* Albums */
+  .albums-grid {
+    display: grid;
+    grid-template-columns: repeat(auto-fill, minmax(230px, 1fr));
+    gap: 18px;
+  }
+  .album-card {
+    background: var(--md-sys-color-surface-container-low);
+    border: 1px solid var(--md-sys-color-outline-variant);
+    border-radius: 20px;
+    overflow: hidden;
+    cursor: pointer;
+    transition: box-shadow 180ms var(--md-motion-standard), transform 180ms;
+  }
+  .album-card:hover { box-shadow: var(--md-sys-elevation-2); transform: translateY(-1px); }
+  .album-cover {
+    aspect-ratio: 4 / 3;
+    background: var(--md-sys-color-surface-container);
+    display: flex; align-items: center; justify-content: center;
+    color: var(--md-sys-color-on-surface-variant);
+    overflow: hidden;
+  }
+  .album-cover img { width: 100%; height: 100%; object-fit: cover; }
+  .album-meta { padding: 14px 16px; }
+  .album-meta h3 { font-size: 15px; font-weight: 500; margin-bottom: 3px; }
+  .album-meta p { font-size: 12px; color: var(--md-sys-color-on-surface-variant); }
+
+  .empty-state {
+    text-align: center;
+    padding: 80px 20px;
+    color: var(--md-sys-color-on-surface-variant);
+  }
+  .empty-state h2 { font-size: 20px; color: var(--md-sys-color-on-surface); margin: 12px 0 8px; font-weight: 400; }
+
+  /* Native Lightbox Dialog */
+  dialog#lightbox {
+    width: 100vw;
+    height: 100dvh;
+    max-width: 100vw;
+    max-height: 100dvh;
+    border: none;
+    border-radius: 0;
+    padding: 0;
+    background: #000;
+    color: #fff;
+  }
+  dialog#lightbox[open] { display: flex; flex-direction: column; }
+  dialog#lightbox::backdrop { background: #000; }
+  .lb-top {
+    height: 64px;
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    padding: 0 18px;
+    background: linear-gradient(to bottom, rgba(0,0,0,0.72), transparent);
+  }
+  .lb-actions { display: flex; gap: 8px; align-items: center; }
+  .lb-btn {
+    background: rgba(255,255,255,0.12);
+    border: none;
+    color: #fff;
+    height: 38px;
+    padding: 0 14px;
+    border-radius: 19px;
+    cursor: pointer;
+    font-size: 13px;
+    font-weight: 500;
+    display: inline-flex;
+    align-items: center;
+    gap: 6px;
+    text-decoration: none;
+  }
+  .lb-btn:hover { background: rgba(255,255,255,0.24); }
+  .lb-body { flex: 1; display: flex; overflow: hidden; position: relative; }
+  .lb-stage { flex: 1; display: flex; align-items: center; justify-content: center; position: relative; padding: 16px; }
+  .lb-stage img, .lb-stage video { max-width: 100%; max-height: 100%; object-fit: contain; border-radius: 6px; }
+  .lb-nav {
+    position: absolute;
+    top: 50%;
+    transform: translateY(-50%);
+    width: 48px; height: 48px;
+    border-radius: 50%;
+    background: rgba(255,255,255,0.14);
+    border: none;
+    color: #fff;
+    display: flex; align-items: center; justify-content: center;
+    cursor: pointer;
+  }
+  .lb-nav:hover { background: rgba(255,255,255,0.28); }
+  .lb-prev { left: 16px; }
+  .lb-next { right: 16px; }
+  .lb-info {
+    width: 340px;
+    background: #1b1b1d;
+    border-left: 1px solid #2e323a;
+    padding: 22px;
+    overflow-y: auto;
+    display: none;
+    font-size: 13px;
+  }
+  .lb-info.open { display: block; }
+  .lb-info h2 { font-size: 16px; margin-bottom: 18px; font-weight: 500; }
+  .info-row { margin-bottom: 14px; }
+  .info-label { color: #9aa0a6; font-size: 11px; text-transform: uppercase; letter-spacing: 0.6px; margin-bottom: 3px; }
+  .info-val { color: #e8eaed; word-break: break-word; }
+
+  /* Modal Dialog Content */
+  .dialog-title { font-size: 20px; font-weight: 400; margin-bottom: 8px; }
+  .dialog-desc { font-size: 13px; color: var(--md-sys-color-on-surface-variant); margin-bottom: 18px; }
+  .modal-actions { display: flex; justify-content: flex-end; gap: 10px; margin-top: 20px; }
+  .album-pick-list { display: flex; flex-direction: column; gap: 6px; max-height: 240px; overflow-y: auto; }
+  .album-pick-item {
+    padding: 10px 14px;
+    border-radius: 12px;
+    border: 1px solid var(--md-sys-color-outline-variant);
+    background: var(--md-sys-color-surface);
+    color: var(--md-sys-color-on-surface);
+    cursor: pointer;
+    text-align: left;
+    display: flex;
+    justify-content: space-between;
+    font-size: 14px;
+  }
+  .album-pick-item:hover { background: var(--md-sys-color-surface-container-high); }
+
+  .segmented-group {
+    display: grid;
+    grid-template-columns: repeat(3, 1fr);
+    border: 1px solid var(--md-sys-color-outline);
+    border-radius: 20px;
+    overflow: hidden;
+    margin-bottom: 16px;
+  }
+  .segmented-group button {
+    height: 36px;
+    border: none;
+    border-right: 1px solid var(--md-sys-color-outline);
+    background: transparent;
+    color: var(--md-sys-color-on-surface);
+    font-size: 13px;
+    font-weight: 500;
+    cursor: pointer;
+  }
+  .segmented-group button:last-child { border-right: none; }
+  .segmented-group button.active {
+    background: var(--md-sys-color-secondary-container);
+    color: var(--md-sys-color-on-secondary-container);
+  }
+
+  /* Drag Overlay & Snackbar */
+  .drop-overlay {
+    position: fixed;
+    inset: 0;
+    background: rgba(11, 87, 208, 0.14);
+    border: 3px dashed var(--md-sys-color-primary);
+    z-index: 400;
+    display: none;
+    align-items: center;
+    justify-content: center;
+    font-size: 20px;
+    font-weight: 500;
+    color: var(--md-sys-color-primary);
+    backdrop-filter: blur(4px);
+  }
+  .drop-overlay.active { display: flex; }
+
+  .snackbar {
+    position: fixed;
+    bottom: 24px;
+    left: 24px;
+    background: #303134;
+    color: #f2f2f2;
+    padding: 12px 20px;
+    border-radius: 12px;
+    font-size: 14px;
+    z-index: 450;
+    display: none;
+    box-shadow: var(--md-sys-elevation-3);
+  }
+  .snackbar.show { display: block; }
+
+  /* Mobile Nav */
+  .mobile-nav {
+    display: none;
+    height: 64px;
+    background: var(--md-sys-color-surface-container-low);
+    border-top: 1px solid var(--md-sys-color-outline-variant);
+    justify-content: space-around;
+    align-items: center;
+    flex-shrink: 0;
+  }
+  .mobile-nav button {
+    border: none;
+    background: transparent;
+    color: var(--md-sys-color-on-surface-variant);
+    display: flex;
+    flex-direction: column;
+    align-items: center;
+    gap: 3px;
+    font-size: 11px;
+    font-weight: 500;
+    cursor: pointer;
+    padding: 6px 12px;
+    border-radius: 16px;
+  }
+  .mobile-nav button.active {
+    background: var(--md-sys-color-secondary-container);
+    color: var(--md-sys-color-on-secondary-container);
+  }
+
+  @media (max-width: 820px) {
+    aside { display: none; }
+    .brand { min-width: auto; }
+    .brand span { display: none; }
+    main { border-top-left-radius: 0; padding: 14px 12px 24px; }
+    .media-card { height: 140px; flex-basis: calc(var(--ratio, 1) * 140px); }
+    .mobile-nav { display: flex; }
+    .lb-info { position: absolute; right: 0; top: 0; bottom: 0; z-index: 10; }
+  }
+</style>
+</head>
+<body>
+
+<!-- Authentication / Initial Setup View -->
+<div class="auth-shell scroller" id="authShell">
+  <div class="auth-card">
+    <div class="auth-logo">
+      <svg viewBox="0 0 24 24" fill="none" aria-hidden="true">
+        <path d="M12 2a5 5 0 0 1 5 5v5h-5V2z" fill="#EA4335"/>
+        <path d="M22 12a5 5 0 0 1-5 5h-5v-5h10z" fill="#FBBC04"/>
+        <path d="M12 22a5 5 0 0 1-5-5v-5h5v10z" fill="#34A853"/>
+        <path d="M2 12a5 5 0 0 1 5-5h5v5H2z" fill="#4285F4"/>
+      </svg>
+      <span>Lumina Photos</span>
+    </div>
+    <h1 class="auth-title" id="authTitle" tabindex="-1">Sign in</h1>
+    <p class="auth-subtitle" id="authSubtitle">Use your Lumina Photos account to access your library.</p>
+    <div class="auth-error" id="authError" role="alert"></div>
+    <form id="authForm" onsubmit="submitAuth(event)">
+      <div class="m3-field" id="displayNameField" style="display:none;">
+        <label for="authDisplayName">Display name</label>
+        <input class="m3-input" id="authDisplayName" name="display_name" type="text" autocomplete="name" enterkeyhint="next" placeholder="e.g. Alex">
+      </div>
+      <div class="m3-field">
+        <label for="authUsername">Username</label>
+        <span id="authUsernameHint" class="field-hint">At least 3 characters</span>
+        <input
+          class="m3-input"
+          id="authUsername"
+          name="username"
+          type="text"
+          autocomplete="username"
+          spellcheck="false"
+          autocorrect="off"
+          autocapitalize="none"
+          enterkeyhint="next"
+          minlength="3"
+          required
+          autofocus
+          aria-describedby="authUsernameHint"
+          data-error="authUsernameError"
+          placeholder="Enter username">
+        <div id="authUsernameError" class="error-msg">Error: Enter a username of at least 3 characters.</div>
+      </div>
+      <div class="m3-field">
+        <label for="authPassword">Password</label>
+        <span id="authPasswordHint" class="field-hint">Minimum 6 characters</span>
+        <div class="m3-input-wrap">
+          <input
+            class="m3-input has-trailing"
+            id="authPassword"
+            name="password"
+            type="password"
+            autocomplete="current-password"
+            enterkeyhint="done"
+            minlength="6"
+            required
+            aria-describedby="authPasswordHint"
+            data-error="authPasswordError"
+            placeholder="Enter password">
+          <button type="button" class="m3-input-trailing" onclick="togglePasswordVis('authPassword', this)" aria-label="Show password">
+            <svg class="icon" viewBox="0 0 24 24" aria-hidden="true"><path d="M12 4.5C7 4.5 2.73 7.61 1 12c1.73 4.39 6 7.5 11 7.5s9.27-3.11 11-7.5c-1.73-4.39-6-7.5-11-7.5zM12 17c-2.76 0-5-2.24-5-5s2.24-5 5-5 5 2.24 5 5-2.24 5-5 5zm0-8c-1.66 0-3 1.34-3 3s1.34 3 3 3 3-1.34 3-3-1.34-3-3-3z"/></svg>
+          </button>
+        </div>
+        <div id="authPasswordError" class="error-msg">Error: Password must be at least 6 characters.</div>
+      </div>
+      <button type="submit" class="btn btn-filled" id="authSubmitBtn" style="width:100%;height:44px;margin-top:8px;">Sign in</button>
+    </form>
+  </div>
+</div>
+
+<!-- Main Application Shell -->
+<div class="app-shell" id="appShell">
+  <header>
+    <button type="button" class="brand" onclick="setView('photos')">
+      <svg viewBox="0 0 24 24" fill="none" aria-hidden="true">
+        <path d="M12 2a5 5 0 0 1 5 5v5h-5V2z" fill="#EA4335"/>
+        <path d="M22 12a5 5 0 0 1-5 5h-5v-5h10z" fill="#FBBC04"/>
+        <path d="M12 22a5 5 0 0 1-5-5v-5h5v10z" fill="#34A853"/>
+        <path d="M2 12a5 5 0 0 1 5-5h5v5H2z" fill="#4285F4"/>
+      </svg>
+      <span>Lumina Photos</span>
+    </button>
+
+    <div class="search-wrap">
+      <span class="search-icon" aria-hidden="true">
+        <svg class="icon" viewBox="0 0 24 24"><path d="M15.5 14h-.79l-.28-.27A6.47 6.47 0 0 0 16 9.5 6.5 6.5 0 1 0 9.5 16c1.61 0 3.09-.59 4.23-1.57l.27.28v.79l5 4.99L20.49 19l-4.99-5zm-6 0C7.01 14 5 11.99 5 9.5S7.01 5 9.5 5 14 7.01 14 9.5 11.99 14 9.5 14z"/></svg>
+      </span>
+      <input id="searchInput" type="search" enterkeyhint="search" placeholder="Search photos, cameras, dates..." oninput="onSearchInput()" aria-label="Search media">
+    </div>
+
+    <div class="top-actions">
+      <input id="fileInput" type="file" multiple accept="image/*,video/*" style="display:none" onchange="handleFiles(this.files)">
+      <button type="button" class="btn btn-tonal" onclick="document.getElementById('fileInput').click()">
+        <svg class="icon" viewBox="0 0 24 24" aria-hidden="true"><path d="M9 16h6v-6h4l-7-7-7 7h4v6zm-4 2h14v2H5v-2z"/></svg>
+        <span>Upload</span>
+      </button>
+      <button type="button" class="btn btn-icon" onclick="triggerScan()" title="Scan library folder" aria-label="Scan library folder">
+        <svg class="icon" viewBox="0 0 24 24" aria-hidden="true"><path d="M17.65 6.35A7.958 7.958 0 0 0 12 4c-4.42 0-7.99 3.58-7.99 8s3.57 8 7.99 8c3.73 0 6.84-2.55 7.73-6h-2.08A5.99 5.99 0 0 1 12 18c-3.31 0-6-2.69-6-6s2.69-6 6-6c1.66 0 3.14.69 4.22 1.78L13 11h7V4l-2.35 2.35z"/></svg>
+      </button>
+      <button type="button" class="btn btn-icon" onclick="toggleColorScheme()" aria-label="Toggle color theme">
+        <span class="theme-icon-dark" aria-hidden="true">
+          <svg class="icon" viewBox="0 0 24 24"><path d="M12 3a9 9 0 1 0 9 9c0-.46-.04-.92-.1-1.36a5.389 5.389 0 0 1-4.4 2.26 5.403 5.403 0 0 1-3.14-9.8c-.44-.06-.9-.1-1.36-.1z"/></svg>
+        </span>
+        <span class="theme-icon-light" aria-hidden="true">
+          <svg class="icon" viewBox="0 0 24 24"><path d="M6.76 4.84l-1.8-1.79-1.41 1.41 1.79 1.79 1.42-1.41zM4 10.5H1v2h3v-2zm9-9.95h-2V3.5h2V.55zm7.45 3.91l-1.41-1.41-1.79 1.79 1.41 1.41 1.79-1.79zm-3.21 13.7l1.79 1.8 1.41-1.41-1.8-1.79-1.4 1.4zM20 10.5v2h3v-2h-3zm-8-5c-3.31 0-6 2.69-6 6s2.69 6 6 6 6-2.69 6-6-2.69-6-6-6zm-1 16.95h2V19.5h-2v2.95zm-7.45-3.91l1.41 1.41 1.79-1.8-1.41-1.41-1.79 1.8z"/></svg>
+        </span>
+      </button>
+
+      <!-- Account Menu Trigger + Native Popover Menu immediately after -->
+      <button id="accountTrigger" type="button" class="avatar-btn" aria-haspopup="menu" aria-expanded="false" commandfor="accountMenu" command="toggle-popover">
+        <div class="avatar-circle" id="avatarInitial" aria-hidden="true">U</div>
+        <span id="avatarLabel">User</span>
+      </button>
+      <div id="accountMenu" popover="auto">
+        <div class="menu-header">
+          <strong id="menuUserName">User</strong>
+          <span id="menuUserRole">Member</span>
+        </div>
+        <div focusgroup="menu nomemory" aria-labelledby="accountTrigger">
+          <button type="button" onclick="openAccountModal()">
+            <svg class="icon" viewBox="0 0 24 24" aria-hidden="true"><path d="M12 17c1.1 0 2-.9 2-2s-.9-2-2-2-2 .9-2 2 .9 2 2 2zm6-9h-1V6c0-2.76-2.24-5-5-5S7 3.24 7 6v2H6c-1.1 0-2 .9-2 2v10c0 1.1.9 2 2 2h12c1.1 0 2-.9 2-2V10c0-1.1-.9-2-2-2zM8.9 6c0-1.71 1.39-3.1 3.1-3.1s3.1 1.39 3.1 3.1v2H8.9V6z"/></svg>
+            <span>Settings &amp; Security</span>
+          </button>
+          <button type="button" onclick="logout()">
+            <svg class="icon" viewBox="0 0 24 24" aria-hidden="true"><path d="M17 7l-1.41 1.41L18.17 11H8v2h10.17l-2.58 2.58L17 17l5-5zM4 5h8V3H4c-1.1 0-2 .9-2 2v14c0 1.1.9 2 2 2h8v-2H4V5z"/></svg>
+            <span>Sign out</span>
+          </button>
+        </div>
+      </div>
+    </div>
+
+    <div class="upload-progress" id="uploadProgress" aria-hidden="true"><div class="upload-progress-bar"></div></div>
+  </header>
+
+  <div class="app-body">
+    <aside class="scroller">
+      <button type="button" class="nav-item active" data-view="photos" onclick="setView('photos')">
+        <svg class="icon" viewBox="0 0 24 24" aria-hidden="true"><path d="M21 19V5c0-1.1-.9-2-2-2H5c-1.1 0-2 .9-2 2v14c0 1.1.9 2 2 2h14c1.1 0 2-.9 2-2zM8.5 13.5l2.5 3.01L14.5 12l4.5 6H5l3.5-4.5z"/></svg>
+        <span>Photos</span>
+      </button>
+      <button type="button" class="nav-item" data-view="videos" onclick="setView('videos')">
+        <svg class="icon" viewBox="0 0 24 24" aria-hidden="true"><path d="M17 10.5V7c0-.55-.45-1-1-1H4c-.55 0-1 .45-1 1v10c0 .55.45 1 1 1h12c.55 0 1-.45 1-1v-3.5l4 4v-11l-4 4z"/></svg>
+        <span>Videos</span>
+      </button>
+      <button type="button" class="nav-item" data-view="favorites" onclick="setView('favorites')">
+        <svg class="icon" viewBox="0 0 24 24" aria-hidden="true"><path d="M12 17.27L18.18 21l-1.64-7.03L22 9.24l-7.19-.61L12 2 9.19 8.63 2 9.24l5.46 4.73L5.82 21z"/></svg>
+        <span>Favorites</span>
+      </button>
+      <button type="button" class="nav-item" data-view="albums" onclick="setView('albums')">
+        <svg class="icon" viewBox="0 0 24 24" aria-hidden="true"><path d="M22 16V4c0-1.1-.9-2-2-2H8c-1.1 0-2 .9-2 2v12c0 1.1.9 2 2 2h12c1.1 0 2-.9 2-2zm-11-4l2.03 2.71L16 11l4 5H8l3-4zM2 6v14c0 1.1.9 2 2 2h14v-2H4V6H2z"/></svg>
+        <span>Albums</span>
+      </button>
+      <button type="button" class="nav-item" data-view="trash" onclick="setView('trash')">
+        <svg class="icon" viewBox="0 0 24 24" aria-hidden="true"><path d="M6 19c0 1.1.9 2 2 2h8c1.1 0 2-.9 2-2V7H6v12zM19 4h-3.5l-1-1h-5l-1 1H5v2h14V4z"/></svg>
+        <span>Trash</span>
+      </button>
+
+      <div class="nav-divider"></div>
+      <div class="nav-section">System</div>
+      <button type="button" class="nav-item" data-view="specs" onclick="setView('specs')">
+        <svg class="icon" viewBox="0 0 24 24" aria-hidden="true"><path d="M15 9H9v6h6V9zm-2 4h-2v-2h2v2zm8-2V9h-2V7c0-1.1-.9-2-2-2h-2V3h-2v2h-2V3H9v2H7c-1.1 0-2 .9-2 2v2H3v2h2v2H3v2h2v2c0 1.1.9 2 2 2h2v2h2v-2h2v2h2v-2h2c1.1 0 2-.9 2-2v-2h2v-2h-2v-2h2zm-4 6H7V7h10v10z"/></svg>
+        <span>Device Specs</span>
+      </button>
+
+      <div class="storage-box">
+        <div><strong>Storage</strong></div>
+        <div class="storage-bar"><div class="storage-bar-fill" id="storageBarFill"></div></div>
+        <div id="storageText">Loading...</div>
+        <div class="specs-pill" id="specsSummary">Detecting hardware...</div>
+      </div>
+    </aside>
+
+    <main id="mainArea" class="scroller">
+      <div class="toolbar">
+        <h1 id="viewTitle" tabindex="-1">Photos</h1>
+        <div id="viewActions"></div>
+      </div>
+
+      <div class="selection-bar" id="selectionBar">
+        <span id="selectionCount" style="font-weight:500;">0 selected</span>
+        <button type="button" class="btn" onclick="batchFavorite(true)">Favorite</button>
+        <button type="button" class="btn" onclick="openAddToAlbumModal()">Add to Album</button>
+        <button type="button" class="btn" id="trashActionBtn" onclick="batchTrash()">Move to Trash</button>
+        <button type="button" class="btn" onclick="clearSelection()">Clear</button>
+      </div>
+
+      <div id="contentArea"></div>
+    </main>
+  </div>
+
+  <nav class="mobile-nav" aria-label="Primary">
+    <button type="button" class="active" data-view="photos" onclick="setView('photos')">
+      <svg class="icon" viewBox="0 0 24 24" aria-hidden="true"><path d="M21 19V5c0-1.1-.9-2-2-2H5c-1.1 0-2 .9-2 2v14c0 1.1.9 2 2 2h14c1.1 0 2-.9 2-2zM8.5 13.5l2.5 3.01L14.5 12l4.5 6H5l3.5-4.5z"/></svg>
+      <span>Photos</span>
+    </button>
+    <button type="button" data-view="favorites" onclick="setView('favorites')">
+      <svg class="icon" viewBox="0 0 24 24" aria-hidden="true"><path d="M12 17.27L18.18 21l-1.64-7.03L22 9.24l-7.19-.61L12 2 9.19 8.63 2 9.24l5.46 4.73L5.82 21z"/></svg>
+      <span>Favorites</span>
+    </button>
+    <button type="button" data-view="albums" onclick="setView('albums')">
+      <svg class="icon" viewBox="0 0 24 24" aria-hidden="true"><path d="M22 16V4c0-1.1-.9-2-2-2H8c-1.1 0-2 .9-2 2v12c0 1.1.9 2 2 2h12c1.1 0 2-.9 2-2zm-11-4l2.03 2.71L16 11l4 5H8l3-4zM2 6v14c0 1.1.9 2 2 2h14v-2H4V6H2z"/></svg>
+      <span>Albums</span>
+    </button>
+    <button type="button" data-view="specs" onclick="setView('specs')">
+      <svg class="icon" viewBox="0 0 24 24" aria-hidden="true"><path d="M15 9H9v6h6V9zm-2 4h-2v-2h2v2zm8-2V9h-2V7c0-1.1-.9-2-2-2h-2V3h-2v2h-2V3H9v2H7c-1.1 0-2 .9-2 2v2H3v2h2v2H3v2h2v2c0 1.1.9 2 2 2h2v2h2v-2h2v2h2v-2h2c1.1 0 2-.9 2-2v-2h2v-2h-2v-2h2zm-4 6H7V7h10v10z"/></svg>
+      <span>Device</span>
+    </button>
+  </nav>
+</div>
+
+<!-- Native Modal Lightbox -->
+<dialog id="lightbox" closedby="any" aria-labelledby="lbTitle">
+  <div class="lb-top">
+    <button type="button" class="lb-btn" onclick="closeLightbox()">
+      <svg class="icon" viewBox="0 0 24 24" aria-hidden="true"><path d="M20 11H7.83l5.59-5.59L12 4l-8 8 8 8 1.41-1.41L7.83 13H20v-2z"/></svg>
+      <span>Back</span>
+    </button>
+    <h1 id="lbTitle" style="font-size:15px;font-weight:500;opacity:0.9;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;max-width:40%;">Media viewer</h1>
+    <div class="lb-actions">
+      <button type="button" class="lb-btn" id="lbFavBtn" onclick="toggleCurrentFav()">Favorite</button>
+      <a class="lb-btn" id="lbDownloadBtn" download>Download</a>
+      <button type="button" class="lb-btn" onclick="toggleInfoPanel()">Info</button>
+      <button type="button" class="lb-btn" onclick="trashCurrent()">Delete</button>
+    </div>
+  </div>
+  <div class="lb-body">
+    <div class="lb-stage">
+      <button type="button" class="lb-nav lb-prev" onclick="navLightbox(-1)" aria-label="Previous item">
+        <svg class="icon icon-lg" viewBox="0 0 24 24" aria-hidden="true"><path d="M15.41 7.41L14 6l-6 6 6 6 1.41-1.41L10.83 12z"/></svg>
+      </button>
+      <div id="lbMediaWrap" style="display:flex;align-items:center;justify-content:center;width:100%;height:100%;"></div>
+      <button type="button" class="lb-nav lb-next" onclick="navLightbox(1)" aria-label="Next item">
+        <svg class="icon icon-lg" viewBox="0 0 24 24" aria-hidden="true"><path d="M10 6L8.59 7.41 13.17 12l-4.58 4.59L10 18l6-6z"/></svg>
+      </button>
+    </div>
+    <div class="lb-info scroller" id="lbInfo"></div>
+  </div>
+</dialog>
+
+<!-- Native Create Album Modal -->
+<dialog id="createAlbumModal" closedby="any" aria-labelledby="createAlbumTitle">
+  <h1 id="createAlbumTitle" class="dialog-title">Create album</h1>
+  <p class="dialog-desc">Organize photos and videos into a collection.</p>
+  <form onsubmit="submitCreateAlbum(event)">
+    <div class="m3-field">
+      <label for="newAlbumName">Album title</label>
+      <input class="m3-input" id="newAlbumName" name="album_name" type="text" required autofocus placeholder="e.g. Summer Trip">
+    </div>
+    <div class="modal-actions">
+      <button type="button" class="btn" onclick="document.getElementById('createAlbumModal').close('cancel')">Cancel</button>
+      <button type="submit" class="btn btn-filled">Create</button>
+    </div>
+  </form>
+</dialog>
+
+<!-- Native Add to Album Modal -->
+<dialog id="addToAlbumModal" closedby="any" aria-labelledby="addToAlbumTitle">
+  <h1 id="addToAlbumTitle" class="dialog-title">Add to album</h1>
+  <p class="dialog-desc">Select an album for the selected items.</p>
+  <div class="album-pick-list scroller" id="albumPickList"></div>
+  <div class="modal-actions">
+    <button type="button" class="btn" autofocus onclick="document.getElementById('addToAlbumModal').close('cancel')">Cancel</button>
+    <button type="button" class="btn btn-tonal" onclick="document.getElementById('addToAlbumModal').close(); openCreateAlbumModal();">New album</button>
+  </div>
+</dialog>
+
+<!-- Native Settings & Security Modal -->
+<dialog id="accountModal" closedby="any" aria-labelledby="accountModalTitle">
+  <h1 id="accountModalTitle" class="dialog-title">Settings &amp; Security</h1>
+  <p class="dialog-desc">Theme preference, password management, and user accounts.</p>
+
+  <div class="m3-field">
+    <label>Appearance</label>
+    <div class="segmented-group" id="themeSegmented" role="group" aria-label="Theme preference">
+      <button type="button" data-scheme="light dark" onclick="setExplicitScheme('light dark')">System</button>
+      <button type="button" data-scheme="light" onclick="setExplicitScheme('light')">Light</button>
+      <button type="button" data-scheme="dark" onclick="setExplicitScheme('dark')">Dark</button>
+    </div>
+  </div>
+
+  <div class="auth-error" id="pwError" role="alert"></div>
+  <form onsubmit="submitChangePassword(event)">
+    <div class="m3-field">
+      <label for="curPassword">Current password</label>
+      <input class="m3-input" id="curPassword" name="current_password" type="password" autocomplete="current-password" required>
+    </div>
+    <div class="m3-field">
+      <label for="newPassword">New password (min 6 chars)</label>
+      <input class="m3-input" id="newPassword" name="new_password" type="password" autocomplete="new-password" minlength="6" required>
+    </div>
+    <button type="submit" class="btn btn-filled" style="width:100%;">Update password</button>
+  </form>
+
+  <div id="adminUsersSection" style="display:none;margin-top:20px;padding-top:16px;border-top:1px solid var(--md-sys-color-outline-variant);">
+    <h2 style="font-size:15px;font-weight:500;margin-bottom:10px;">Add User Account</h2>
+    <form onsubmit="submitCreateUser(event)">
+      <div class="m3-field">
+        <label for="addUsername">Username</label>
+        <input class="m3-input" id="addUsername" name="new_username" type="text" autocomplete="off" spellcheck="false" minlength="3" required placeholder="username">
+      </div>
+      <div class="m3-field">
+        <label for="addUserPass">Password</label>
+        <input class="m3-input" id="addUserPass" name="new_user_password" type="password" autocomplete="new-password" minlength="6" required placeholder="min 6 chars">
+      </div>
+      <button type="submit" class="btn btn-tonal" style="width:100%;">Create user</button>
+    </form>
+  </div>
+
+  <div class="modal-actions">
+    <button type="button" class="btn" autofocus onclick="document.getElementById('accountModal').close('close')">Close</button>
+  </div>
+</dialog>
+
+<div class="drop-overlay" id="dropOverlay">Drop photos &amp; videos to upload</div>
+<div class="snackbar" id="snackbar" role="status" aria-live="polite"></div>
+
+<script>
+let state = {
+  user: null,
+  needsSetup: false,
+  view: 'photos',
+  albumId: null,
+  albumName: null,
+  items: [],
+  albums: [],
+  selected: new Set(),
+  lbIndex: -1,
+  infoOpen: false,
+  specs: null,
+  searchTimer: null,
+};
+
+async function init() {
+  setupColorSchemeSync();
+  setupDialogAndPopoverFallbacks();
+  setupFormValidationAria();
+  setupDragDrop();
+  document.addEventListener('keydown', onKeyDown);
+  await checkAuthAndBoot();
+}
+
+/* Dark Mode Toggle & System Sync (Modern Web Guidance) */
+function getSystemScheme() {
+  return window.matchMedia && window.matchMedia('(prefers-color-scheme: dark)').matches ? 'dark' : 'light';
+}
+
+function getRenderedScheme() {
+  const meta = document.querySelector('meta[name="color-scheme"]').content;
+  if (meta === 'light' || meta === 'dark') return meta;
+  return getSystemScheme();
+}
+
+function applyScheme(value, persist = true) {
+  const meta = document.querySelector('meta[name="color-scheme"]');
+  meta.content = value;
+  if (persist) {
+    try {
+      if (value === 'light dark') localStorage.removeItem('color-scheme');
+      else localStorage.setItem('color-scheme', value);
+    } catch (_) {}
+  }
+  syncThemeSegmented();
+}
+
+function toggleColorScheme() {
+  const target = getRenderedScheme() === 'dark' ? 'light' : 'dark';
+  const sys = getSystemScheme();
+  // If user reverts back to system preference, remove stored override rather than pinning it
+  applyScheme(target === sys ? 'light dark' : target, true);
+}
+
+function setExplicitScheme(scheme) {
+  applyScheme(scheme, true);
+}
+
+function syncThemeSegmented() {
+  const meta = document.querySelector('meta[name="color-scheme"]').content || 'light dark';
+  document.querySelectorAll('#themeSegmented button').forEach(btn => {
+    btn.classList.toggle('active', btn.dataset.scheme === meta);
+  });
+}
+
+function setupColorSchemeSync() {
+  syncThemeSegmented();
+  window.addEventListener('storage', (e) => {
+    if (e.key === 'color-scheme') {
+      applyScheme(e.newValue === 'light' || e.newValue === 'dark' ? e.newValue : 'light dark', false);
+    }
+  });
+  if (window.matchMedia) {
+    window.matchMedia('(prefers-color-scheme: dark)').addEventListener('change', () => {
+      syncThemeSegmented();
+    });
+  }
+}
+
+/* Native Dialog & Popover Fallbacks (Modern Web Guidance) */
+function setupDialogAndPopoverFallbacks() {
+  // 1. Popover polyfill only if missing
+  if (!Object.hasOwn(HTMLElement.prototype, 'popover')) {
+    import('https://unpkg.com/@oddbird/popover-polyfill@latest/dist/popover.min.js').catch(() => {});
+  }
+
+  // 2. Light-dismiss fallback for <dialog closedby="any"> when closedBy is unsupported
+  if (!('closedBy' in HTMLDialogElement.prototype)) {
+    const outside = (e, dialog) => {
+      const r = dialog.getBoundingClientRect();
+      return e.clientX < r.left || e.clientX > r.right || e.clientY < r.top || e.clientY > r.bottom;
+    };
+    for (const dialog of document.querySelectorAll('dialog[closedby="any"]')) {
+      let pressedOutside = false;
+      dialog.addEventListener('pointerdown', (e) => { pressedOutside = outside(e, dialog); });
+      dialog.addEventListener('pointerup', (e) => {
+        if (pressedOutside && outside(e, dialog)) dialog.close('backdrop');
+      });
+    }
+  }
+
+  // 3. Reset returnValue on close & stop video playback if lightbox closed via Esc/backdrop
+  for (const dialog of document.querySelectorAll('dialog')) {
+    dialog.addEventListener('close', () => {
+      dialog.returnValue = '';
+      if (dialog.id === 'lightbox') {
+        document.getElementById('lbMediaWrap').innerHTML = '';
+        cleanupViewTransitionNames();
+      }
+    });
+  }
+
+  // 4. Focusgroup fallback for popup menu when focusGroup is unsupported
+  if (!('focusGroup' in HTMLElement.prototype)) {
+    document.querySelectorAll('[focusgroup~="menu"]').forEach(group => {
+      group.setAttribute('role', 'menu');
+      group.querySelectorAll('button:not([role])').forEach(item => item.setAttribute('role', 'menuitem'));
+      group.addEventListener('keydown', (event) => {
+        if (!['ArrowDown', 'ArrowUp', 'Home', 'End'].includes(event.key)) return;
+        const items = [...group.querySelectorAll('button')].filter(b => !b.disabled);
+        const cur = items.indexOf(document.activeElement);
+        if (cur < 0) return;
+        const next = event.key === 'Home' ? 0 : event.key === 'End' ? items.length - 1
+          : (cur + (event.key === 'ArrowUp' ? -1 : 1) + items.length) % items.length;
+        event.preventDefault();
+        items[next].focus({ preventScroll: true });
+      }, true);
+    });
+  }
+
+  // 5. Account popover toggle sync, invoker fallback, & non-anchor positioning fallback
+  const trigger = document.getElementById('accountTrigger');
+  const menu = document.getElementById('accountMenu');
+  if (trigger && !('commandForElement' in HTMLButtonElement.prototype)) {
+    trigger.setAttribute('popovertarget', 'accountMenu');
+  }
+  if (menu) {
+    menu.addEventListener('toggle', (e) => {
+      const open = e.newState === 'open';
+      trigger.setAttribute('aria-expanded', open ? 'true' : 'false');
+      if (open && !CSS.supports('position-area: block-end')) {
+        const r = trigger.getBoundingClientRect();
+        menu.style.top = `${r.bottom + 6}px`;
+        menu.style.left = `${Math.max(8, r.right - 260)}px`;
+      }
+    });
+  }
+}
+
+/* Accessible Form Validation after Interaction (Modern Web Guidance) */
+function setupFormValidationAria() {
+  const announcer = document.createElement('div');
+  announcer.setAttribute('aria-live', 'polite');
+  announcer.classList.add('visually-hidden');
+  document.body.append(announcer);
+
+  const linkError = (el, shown) => {
+    const errorId = el.dataset.error;
+    if (!errorId) return;
+    const ids = (el.getAttribute('aria-describedby') || '').split(/\s+/).filter(id => id && id !== errorId);
+    if (shown) ids.push(errorId);
+    if (ids.length) el.setAttribute('aria-describedby', ids.join(' '));
+    else el.removeAttribute('aria-describedby');
+  };
+
+  let announceTimer;
+  const flagged = new WeakSet();
+  const supportsUserInvalid = CSS.supports('selector(:user-invalid)');
+
+  const syncAria = (el, announce = false) => {
+    if (!el.matches?.('input, select, textarea')) return;
+    const invalid = supportsUserInvalid ? el.matches(':user-invalid') : el.classList.contains('user-invalid-fallback');
+    if (invalid) {
+      el.setAttribute('aria-invalid', 'true');
+      linkError(el, true);
+      flagged.add(el);
+      if (announce) {
+        const errEl = document.getElementById(el.dataset.error);
+        if (errEl) {
+          clearTimeout(announceTimer);
+          announceTimer = setTimeout(() => { announcer.textContent = errEl.textContent.trim(); }, 350);
+        }
+      }
+    } else if (flagged.has(el) || el.getAttribute('aria-invalid') !== 'true') {
+      el.setAttribute('aria-invalid', 'false');
+      linkError(el, false);
+      flagged.delete(el);
+    }
+  };
+
+  document.querySelectorAll('input').forEach(el => el.setAttribute('aria-invalid', 'false'));
+  document.addEventListener('blur', (e) => {
+    if (!supportsUserInvalid && e.target.checkValidity) {
+      e.target.classList.toggle('user-invalid-fallback', !e.target.validity.valid);
+      e.target.classList.toggle('user-valid-fallback', e.target.validity.valid);
+    }
+    syncAria(e.target, true);
+  }, true);
+  document.addEventListener('input', (e) => {
+    if (!supportsUserInvalid && e.target.checkValidity && e.target.classList.contains('user-invalid-fallback')) {
+      e.target.classList.toggle('user-invalid-fallback', !e.target.validity.valid);
+      e.target.classList.toggle('user-valid-fallback', e.target.validity.valid);
+    }
+    if (e.target.hasAttribute('aria-invalid')) syncAria(e.target);
+  });
+  document.addEventListener('invalid', (e) => {
+    if (!supportsUserInvalid && e.target.classList) {
+      e.target.classList.add('user-invalid-fallback');
+    }
+    syncAria(e.target);
+  }, true);
+}
+
+/* Auth Flow */
+async function checkAuthAndBoot() {
+  const res = await fetch('/api/auth/status');
+  const data = await res.json();
+  state.needsSetup = !!data.needs_setup;
+  state.user = data.user || null;
+
+  if (!data.authenticated) {
+    showAuthView(data.needs_setup);
+    return;
+  }
+  hideAuthView();
+  updateUserUI();
+  await Promise.all([loadSpecs(), loadView()]);
+}
+
+function showAuthView(needsSetup) {
+  document.getElementById('appShell').classList.remove('active');
+  document.getElementById('authShell').classList.add('active');
+  document.getElementById('authError').classList.remove('visible');
+  document.getElementById('authTitle').textContent = needsSetup ? 'Create admin account' : 'Sign in';
+  document.getElementById('authSubtitle').textContent = needsSetup
+    ? 'Set up the first administrator account for your Lumina Photos server.'
+    : 'Enter your username and password to view your media library.';
+  document.getElementById('displayNameField').style.display = needsSetup ? 'block' : 'none';
+  document.getElementById('authPassword').autocomplete = needsSetup ? 'new-password' : 'current-password';
+  document.getElementById('authSubmitBtn').textContent = needsSetup ? 'Create account' : 'Sign in';
+  document.getElementById('authTitle').focus();
+}
+
+function hideAuthView() {
+  document.getElementById('authShell').classList.remove('active');
+  document.getElementById('appShell').classList.add('active');
+}
+
+function togglePasswordVis(id, btn) {
+  const el = document.getElementById(id);
+  const show = el.type === 'password';
+  el.type = show ? 'text' : 'password';
+  btn.setAttribute('aria-label', show ? 'Hide password' : 'Show password');
+}
+
+async function submitAuth(e) {
+  e.preventDefault();
+  const errEl = document.getElementById('authError');
+  errEl.classList.remove('visible');
+
+  const username = document.getElementById('authUsername').value.trim();
+  const password = document.getElementById('authPassword').value;
+  const display_name = document.getElementById('authDisplayName').value.trim();
+
+  const endpoint = state.needsSetup ? '/api/auth/setup' : '/api/auth/login';
+  const payload = state.needsSetup ? { username, password, display_name: display_name || null } : { username, password };
+
+  const res = await fetch(endpoint, {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify(payload),
+  });
+  const data = await res.json();
+  if (!res.ok) {
+    errEl.textContent = data.error || 'Authentication failed';
+    errEl.classList.add('visible');
+    return;
+  }
+
+  state.user = data.user;
+  state.needsSetup = false;
+  document.getElementById('authPassword').value = '';
+  hideAuthView();
+  updateUserUI();
+  await Promise.all([loadSpecs(), loadView()]);
+}
+
+function updateUserUI() {
+  if (!state.user) return;
+  const name = state.user.display_name || state.user.username;
+  document.getElementById('avatarInitial').textContent = name.charAt(0).toUpperCase();
+  document.getElementById('avatarLabel').textContent = name;
+  document.getElementById('menuUserName').textContent = name;
+  document.getElementById('menuUserRole').textContent = state.user.is_admin ? 'Administrator' : 'Member';
+}
+
+async function logout() {
+  const menu = document.getElementById('accountMenu');
+  if (menu.matches(':popover-open')) menu.hidePopover();
+  await fetch('/api/auth/logout', { method: 'POST' });
+  state.user = null;
+  state.items = [];
+  showAuthView(false);
+}
+
+async function apiFetch(url, options = {}) {
+  const res = await fetch(url, options);
+  if (res.status === 401) {
+    await checkAuthAndBoot();
+    throw new Error('Unauthorized');
+  }
+  return res;
+}
+
+/* Specs & Views */
+async function loadSpecs() {
+  try {
+    const res = await apiFetch('/api/system/specs');
+    const data = await res.json();
+    state.specs = data;
+    const d = data.device;
+    const l = data.library;
+    const usedGb = (l.total_size_bytes / 1073741824).toFixed(2);
+    const pct = d.disk_total_gb > 0 ? Math.min(100, ((d.disk_total_gb - d.disk_available_gb) / d.disk_total_gb) * 100) : 0;
+    document.getElementById('storageBarFill').style.width = pct.toFixed(1) + '%';
+    document.getElementById('storageText').textContent = `${usedGb} GB used · ${d.disk_available_gb} GB free`;
+    document.getElementById('specsSummary').innerHTML =
+      `${escapeHtml(d.arch)} · ${d.cpu_cores} cores · ${d.total_ram_mb} MiB<br>Workers: ${d.tuning.async_workers} · Thumb jobs: ${d.tuning.thumb_concurrency}`;
+  } catch (e) {}
+}
+
+function setView(view, albumId = null, albumName = null) {
+  state.view = view;
+  state.albumId = albumId;
+  state.albumName = albumName;
+  state.selected.clear();
+  updateSelectionBar();
+  document.querySelectorAll('.nav-item, .mobile-nav button').forEach(el => {
+    el.classList.toggle('active', el.dataset.view === view);
+  });
+  const update = () => loadView().then(() => document.getElementById('viewTitle').focus());
+  if (document.startViewTransition) {
+    document.startViewTransition(update);
+  } else {
+    update();
+  }
+}
+
+function onSearchInput() {
+  clearTimeout(state.searchTimer);
+  state.searchTimer = setTimeout(() => {
+    if (state.view === 'albums' || state.view === 'specs') setView('photos');
+    else loadView();
+  }, 220);
+}
+
+async function loadView() {
+  const titleEl = document.getElementById('viewTitle');
+  const actionsEl = document.getElementById('viewActions');
+  const contentEl = document.getElementById('contentArea');
+  actionsEl.innerHTML = '';
+
+  if (state.view === 'specs') {
+    titleEl.textContent = 'Device Specs & Runtime Tuning';
+    await loadSpecs();
+    renderSpecs(contentEl);
+    return;
+  }
+
+  if (state.view === 'albums' && !state.albumId) {
+    titleEl.textContent = 'Albums';
+    actionsEl.innerHTML = `<button type="button" class="btn btn-filled" onclick="openCreateAlbumModal()">New album</button>`;
+    const res = await apiFetch('/api/albums');
+    state.albums = await res.json();
+    renderAlbums(contentEl);
+    return;
+  }
+
+  const params = new URLSearchParams({ limit: '200', offset: '0' });
+  const q = document.getElementById('searchInput').value.trim();
+  if (q) params.set('q', q);
+
+  if (state.view === 'photos') titleEl.textContent = q ? `Search: "${q}"` : 'Photos';
+  else if (state.view === 'videos') { titleEl.textContent = 'Videos'; params.set('kind', 'video'); }
+  else if (state.view === 'favorites') { titleEl.textContent = 'Favorites'; params.set('favorite', 'true'); }
+  else if (state.view === 'trash') { titleEl.textContent = 'Trash'; params.set('trashed', 'true'); }
+  else if (state.view === 'albums' && state.albumId) {
+    titleEl.textContent = state.albumName || 'Album';
+    params.set('album_id', state.albumId);
+    actionsEl.innerHTML = `<button type="button" class="btn" onclick="setView('albums')">All albums</button>`;
+  }
+
+  const res = await apiFetch('/api/media?' + params.toString());
+  const data = await res.json();
+  state.items = data.items || [];
+  renderTimeline(contentEl);
+}
+
+function renderTimeline(container) {
+  if (!state.items.length) {
+    container.innerHTML = `
+      <div class="empty-state">
+        <svg class="icon" style="width:48px;height:48px;opacity:0.5;" viewBox="0 0 24 24" aria-hidden="true"><path d="M21 19V5c0-1.1-.9-2-2-2H5c-1.1 0-2 .9-2 2v14c0 1.1.9 2 2 2h14c1.1 0 2-.9 2-2zM8.5 13.5l2.5 3.01L14.5 12l4.5 6H5l3.5-4.5z"/></svg>
+        <h2>No photos or videos here</h2>
+        <p>Drag and drop media anywhere, or click <strong>Upload</strong>.</p>
+      </div>`;
+    return;
+  }
+
+  const groups = new Map();
+  for (let i = 0; i < state.items.length; i++) {
+    const item = state.items[i];
+    const label = formatDateGroup(item.taken_at);
+    if (!groups.has(label)) groups.set(label, []);
+    groups.get(label).push({ item, index: i });
+  }
+
+  let html = '';
+  let groupIdx = 0;
+  for (const [label, entries] of groups.entries()) {
+    // Only defer rendering for off-screen groups (never the first group above the fold)
+    const deferredClass = groupIdx > 0 ? 'deferred-group' : '';
+    html += `<section class="date-group ${deferredClass}"><h2 class="date-header">${escapeHtml(label)}</h2><div class="justified-grid">`;
+    for (const { item, index } of entries) {
+      const sel = state.selected.has(item.id) ? 'selected' : '';
+      const favActive = item.is_favorite ? 'active' : '';
+      const ratio = item.width && item.height ? Math.max(0.55, Math.min(2.4, item.width / item.height)) : 1.33;
+
+      // Optimize LCP image priority: high for first image, standard for top group, lazy below the fold
+      let imgAttrs = '';
+      if (index === 0) imgAttrs = 'fetchpriority="high" decoding="async"';
+      else if (groupIdx > 0) imgAttrs = 'loading="lazy" decoding="async"';
+      else imgAttrs = 'decoding="async"';
+
+      const thumbHtml = item.has_thumb
+        ? `<img src="/api/media/${item.id}/thumb" ${imgAttrs} alt="${escapeHtml(item.filename)}">`
+        : `<div class="video-placeholder"><svg class="icon icon-lg" viewBox="0 0 24 24" aria-hidden="true"><path d="M17 10.5V7c0-.55-.45-1-1-1H4c-.55 0-1 .45-1 1v10c0 .55.45 1 1 1h12c.55 0 1-.45 1-1v-3.5l4 4v-11l-4 4z"/></svg><span>${escapeHtml(item.filename)}</span></div>`;
+      const videoBadge = item.kind === 'video'
+        ? `<div class="video-badge">▶ ${item.duration_secs ? formatDuration(item.duration_secs) : 'Video'}</div>`
+        : '';
+
+      html += `
+        <div class="media-card ${sel}" style="--ratio:${ratio.toFixed(3)}" data-id="${item.id}" onclick="onCardClick(event, ${index}, '${item.id}')">
+          ${thumbHtml}
+          ${videoBadge}
+          <div class="card-overlay">
+            <div class="card-top">
+              <button type="button" class="check-circle" onclick="toggleSelect(event, '${item.id}')" aria-label="Select ${escapeHtml(item.filename)}">
+                <svg class="icon" style="width:16px;height:16px;" viewBox="0 0 24 24" aria-hidden="true"><path d="M9 16.17L4.83 12l-1.42 1.41L9 19 21 7l-1.41-1.41z"/></svg>
+              </button>
+              <button type="button" class="fav-btn ${favActive}" onclick="toggleFav(event, '${item.id}', ${!item.is_favorite})" aria-label="Toggle favorite for ${escapeHtml(item.filename)}">
+                <svg class="icon" viewBox="0 0 24 24" aria-hidden="true"><path d="${item.is_favorite ? 'M12 17.27L18.18 21l-1.64-7.03L22 9.24l-7.19-.61L12 2 9.19 8.63 2 9.24l5.46 4.73L5.82 21z' : 'M22 9.24l-7.19-.62L12 2 9.19 8.63 2 9.24l5.46 4.73L5.82 21 12 17.27 18.18 21l-1.63-7.03L22 9.24zM12 15.4l-3.76 2.27 1-4.28-3.32-2.88 4.38-.38L12 6.1l1.71 4.04 4.38.38-3.32 2.88 1 4.28L12 15.4z'}"/></svg>
+              </button>
+            </div>
+          </div>
+        </div>`;
+    }
+    html += `</div></section>`;
+    groupIdx++;
+  }
+  container.innerHTML = html;
+}
+
+function renderAlbums(container) {
+  if (!state.albums.length) {
+    container.innerHTML = `
+      <div class="empty-state">
+        <h2>No albums yet</h2>
+        <p>Create an album to group your favorite photos and videos.</p>
+      </div>`;
+    return;
+  }
+  let html = `<div class="albums-grid">`;
+  for (const a of state.albums) {
+    const cover = a.cover_media_id
+      ? `<img src="/api/media/${a.cover_media_id}/thumb" loading="lazy" decoding="async" alt="${escapeHtml(a.name)}">`
+      : `<span>Empty album</span>`;
+    html += `
+      <div class="album-card" onclick="setView('albums', '${a.id}', '${escapeHtml(a.name)}')">
+        <div class="album-cover">${cover}</div>
+        <div class="album-meta">
+          <h3>${escapeHtml(a.name)}</h3>
+          <p>${a.item_count} items</p>
+        </div>
+      </div>`;
+  }
+  html += `</div>`;
+  container.innerHTML = html;
+}
+
+function renderSpecs(container) {
+  if (!state.specs) return;
+  const d = state.specs.device;
+  const l = state.specs.library;
+  const p = state.specs.paths || {};
+  container.innerHTML = `
+    <div style="display:grid;grid-template-columns:repeat(auto-fit,minmax(280px,1fr));gap:16px;">
+      <div class="album-card" style="padding:20px;cursor:default;">
+        <h2 style="margin-bottom:14px;font-size:16px;font-weight:500;">Hardware Profile</h2>
+        <div class="info-row"><div class="info-label" style="color:var(--md-sys-color-on-surface-variant);">Architecture / OS</div><div>${escapeHtml(d.arch)} · ${escapeHtml(d.os_name)}</div></div>
+        <div class="info-row"><div class="info-label" style="color:var(--md-sys-color-on-surface-variant);">Processor</div><div>${escapeHtml(d.cpu_brand)} (${d.cpu_cores} cores)</div></div>
+        <div class="info-row"><div class="info-label" style="color:var(--md-sys-color-on-surface-variant);">Memory</div><div>${d.total_ram_mb} MiB total (${d.available_ram_mb} MiB available)</div></div>
+        <div class="info-row"><div class="info-label" style="color:var(--md-sys-color-on-surface-variant);">Disk Storage</div><div>${d.disk_available_gb} GB free of ${d.disk_total_gb} GB</div></div>
+      </div>
+      <div class="album-card" style="padding:20px;cursor:default;">
+        <h2 style="margin-bottom:14px;font-size:16px;font-weight:500;">Auto-Tuned Rust Runtime</h2>
+        <div class="info-row"><div class="info-label" style="color:var(--md-sys-color-on-surface-variant);">Profile Tier</div><div>${escapeHtml(d.tuning.tier)}</div></div>
+        <div class="info-row"><div class="info-label" style="color:var(--md-sys-color-on-surface-variant);">Tokio Thread Pools</div><div>${d.tuning.async_workers} async / ${d.tuning.blocking_workers} blocking</div></div>
+        <div class="info-row"><div class="info-label" style="color:var(--md-sys-color-on-surface-variant);">Thumbnail Semaphore</div><div>${d.tuning.thumb_concurrency} concurrent jobs (${d.tuning.thumb_max_px}px)</div></div>
+        <div class="info-row"><div class="info-label" style="color:var(--md-sys-color-on-surface-variant);">SQLite WAL Cache</div><div>${(d.tuning.sqlite_cache_kb / 1024).toFixed(0)} MiB</div></div>
+      </div>
+      <div class="album-card" style="padding:20px;cursor:default;">
+        <h2 style="margin-bottom:14px;font-size:16px;font-weight:500;">Library &amp; Config Paths</h2>
+        <div class="info-row"><div class="info-label" style="color:var(--md-sys-color-on-surface-variant);">Config File</div><div style="word-break:break-all;">${escapeHtml(p.config_file || 'Built-in defaults')}</div></div>
+        <div class="info-row"><div class="info-label" style="color:var(--md-sys-color-on-surface-variant);">Media Directory</div><div style="word-break:break-all;">${escapeHtml(p.media_dir || '—')}</div></div>
+        <div class="info-row"><div class="info-label" style="color:var(--md-sys-color-on-surface-variant);">Media Items</div><div>${l.total_photos} photos · ${l.total_videos} videos (${formatBytes(l.total_size_bytes)})</div></div>
+        <div class="info-row"><div class="info-label" style="color:var(--md-sys-color-on-surface-variant);">Collections</div><div>${l.total_favorites} favorites · ${l.total_albums} albums · ${l.total_trashed} trashed</div></div>
+      </div>
+    </div>`;
+}
+
+/* Selection & Actions */
+function onCardClick(e, index, id) {
+  if (state.selected.size > 0) toggleSelect(e, id);
+  else openLightbox(index, e.currentTarget);
+}
+
+function toggleSelect(e, id) {
+  e.stopPropagation();
+  if (state.selected.has(id)) state.selected.delete(id);
+  else state.selected.add(id);
+  const card = document.querySelector(`.media-card[data-id="${id}"]`);
+  if (card) card.classList.toggle('selected', state.selected.has(id));
+  updateSelectionBar();
+}
+
+function clearSelection() {
+  state.selected.clear();
+  document.querySelectorAll('.media-card.selected').forEach(el => el.classList.remove('selected'));
+  updateSelectionBar();
+}
+
+function updateSelectionBar() {
+  const bar = document.getElementById('selectionBar');
+  const count = state.selected.size;
+  bar.classList.toggle('visible', count > 0);
+  document.getElementById('selectionCount').textContent = `${count} selected`;
+  document.getElementById('trashActionBtn').textContent = state.view === 'trash' ? 'Restore' : 'Move to Trash';
+}
+
+async function toggleFav(e, id, fav) {
+  e.stopPropagation();
+  await apiFetch(`/api/media/${id}`, {
+    method: 'PATCH',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({ is_favorite: fav })
+  });
+  await loadView();
+}
+
+async function batchFavorite(fav) {
+  for (const id of state.selected) {
+    await apiFetch(`/api/media/${id}`, {
+      method: 'PATCH',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ is_favorite: fav })
+    });
+  }
+  clearSelection();
+  await loadView();
+  showSnackbar('Updated favorites');
+}
+
+async function batchTrash() {
+  const restore = state.view === 'trash';
+  for (const id of state.selected) {
+    await apiFetch(`/api/media/${id}`, {
+      method: 'PATCH',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ is_trashed: !restore })
+    });
+  }
+  clearSelection();
+  await Promise.all([loadView(), loadSpecs()]);
+  showSnackbar(restore ? 'Restored items' : 'Moved to Trash');
+}
+
+/* Native Modal Openers */
+function openCreateAlbumModal() {
+  document.getElementById('newAlbumName').value = '';
+  document.getElementById('createAlbumModal').showModal();
+}
+
+async function submitCreateAlbum(e) {
+  e.preventDefault();
+  const name = document.getElementById('newAlbumName').value.trim();
+  if (!name) return;
+  const res = await apiFetch('/api/albums', {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({ name })
+  });
+  const album = await res.json();
+  document.getElementById('createAlbumModal').close('create');
+  if (state.selected.size > 0) await addSelectedToAlbum(album.id);
+  await loadView();
+  showSnackbar('Album created');
+}
+
+async function openAddToAlbumModal() {
+  const res = await apiFetch('/api/albums');
+  const albums = await res.json();
+  const list = document.getElementById('albumPickList');
+  if (!albums.length) {
+    openCreateAlbumModal();
+    return;
+  }
+  list.innerHTML = albums.map(a =>
+    `<button type="button" class="album-pick-item" onclick="addSelectedToAlbum('${a.id}')"><span>${escapeHtml(a.name)}</span><span style="opacity:0.7;">${a.item_count}</span></button>`
+  ).join('');
+  document.getElementById('addToAlbumModal').showModal();
+}
+
+async function addSelectedToAlbum(albumId) {
+  await apiFetch(`/api/albums/${albumId}/items`, {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({ media_ids: Array.from(state.selected) })
+  });
+  document.getElementById('addToAlbumModal').close('added');
+  clearSelection();
+  showSnackbar('Added to album');
+}
+
+function openAccountModal() {
+  const menu = document.getElementById('accountMenu');
+  if (menu.matches(':popover-open')) menu.hidePopover();
+  document.getElementById('pwError').classList.remove('visible');
+  document.getElementById('curPassword').value = '';
+  document.getElementById('newPassword').value = '';
+  document.getElementById('adminUsersSection').style.display = state.user && state.user.is_admin ? 'block' : 'none';
+  syncThemeSegmented();
+  document.getElementById('accountModal').showModal();
+}
+
+async function submitChangePassword(e) {
+  e.preventDefault();
+  const err = document.getElementById('pwError');
+  err.classList.remove('visible');
+  const current_password = document.getElementById('curPassword').value;
+  const new_password = document.getElementById('newPassword').value;
+  const res = await apiFetch('/api/auth/password', {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({ current_password, new_password })
+  });
+  const data = await res.json();
+  if (!res.ok) {
+    err.textContent = data.error || 'Failed to update password';
+    err.classList.add('visible');
+    return;
+  }
+  document.getElementById('accountModal').close('saved');
+  showSnackbar('Password updated');
+}
+
+async function submitCreateUser(e) {
+  e.preventDefault();
+  const err = document.getElementById('pwError');
+  err.classList.remove('visible');
+  const username = document.getElementById('addUsername').value.trim();
+  const password = document.getElementById('addUserPass').value;
+  const res = await apiFetch('/api/auth/users', {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({ username, password })
+  });
+  const data = await res.json();
+  if (!res.ok) {
+    err.textContent = data.error || 'Failed to create user';
+    err.classList.add('visible');
+    return;
+  }
+  document.getElementById('addUsername').value = '';
+  document.getElementById('addUserPass').value = '';
+  showSnackbar(`User "${data.username}" created`);
+}
+
+/* Native Lightbox with View Transitions */
+function cleanupViewTransitionNames() {
+  document.querySelectorAll('.vt-active').forEach(el => el.classList.remove('vt-active'));
+}
+
+function openLightbox(index, cardEl) {
+  state.lbIndex = index;
+  const dialog = document.getElementById('lightbox');
+  const wrap = document.getElementById('lbMediaWrap');
+
+  const show = () => {
+    cleanupViewTransitionNames();
+    wrap.classList.add('vt-active');
+    renderLightbox();
+    dialog.showModal();
+  };
+
+  if (document.startViewTransition && cardEl) {
+    cardEl.classList.add('vt-active');
+    const vt = document.startViewTransition(() => {
+      cardEl.classList.remove('vt-active');
+      show();
+    });
+    vt.finished.finally(cleanupViewTransitionNames);
+  } else {
+    show();
+  }
+}
+
+function closeLightbox() {
+  const dialog = document.getElementById('lightbox');
+  if (dialog.open) dialog.close('close');
+}
+
+function navLightbox(delta) {
+  if (!state.items.length) return;
+  state.lbIndex = (state.lbIndex + delta + state.items.length) % state.items.length;
+  renderLightbox();
+}
+
+function renderLightbox() {
+  const item = state.items[state.lbIndex];
+  if (!item) return;
+  document.getElementById('lbTitle').textContent = item.filename;
+  document.getElementById('lbFavBtn').textContent = item.is_favorite ? 'Favorited' : 'Favorite';
+  const dl = document.getElementById('lbDownloadBtn');
+  dl.href = `/api/media/${item.id}/file`;
+  dl.download = item.filename;
+
+  const wrap = document.getElementById('lbMediaWrap');
+  wrap.innerHTML = item.kind === 'video'
+    ? `<video src="/api/media/${item.id}/file" controls autoplay playsinline></video>`
+    : `<img src="/api/media/${item.id}/file" alt="${escapeHtml(item.filename)}" decoding="async">`;
+
+  const dims = item.width && item.height ? `${item.width} × ${item.height}` : 'Unknown';
+  const cam = [item.camera_make, item.camera_model].filter(Boolean).join(' ') || 'Unknown';
+  const exposure = [item.aperture, item.shutter_speed, item.iso ? `ISO ${item.iso}` : null, item.focal_length].filter(Boolean).join(' · ') || '—';
+  const gps = item.gps_lat != null && item.gps_lon != null ? `${item.gps_lat.toFixed(5)}, ${item.gps_lon.toFixed(5)}` : '—';
+
+  document.getElementById('lbInfo').innerHTML = `
+    <h2>Details</h2>
+    <div class="info-row"><div class="info-label">Filename</div><div class="info-val">${escapeHtml(item.filename)}</div></div>
+    <div class="info-row"><div class="info-label">Date Taken</div><div class="info-val">${new Date(item.taken_at).toLocaleString()}</div></div>
+    <div class="info-row"><div class="info-label">Dimensions &amp; Size</div><div class="info-val">${dims} · ${formatBytes(item.size_bytes)}</div></div>
+    <div class="info-row"><div class="info-label">Camera</div><div class="info-val">${escapeHtml(cam)}</div></div>
+    <div class="info-row"><div class="info-label">Exposure</div><div class="info-val">${escapeHtml(exposure)}</div></div>
+    <div class="info-row"><div class="info-label">Location</div><div class="info-val">${gps}</div></div>
+    <div class="info-row"><div class="info-label">SHA-256</div><div class="info-val" style="font-family:monospace;font-size:11px;">${item.sha256}</div></div>
+  `;
+}
+
+function toggleInfoPanel() {
+  state.infoOpen = !state.infoOpen;
+  document.getElementById('lbInfo').classList.toggle('open', state.infoOpen);
+}
+
+async function toggleCurrentFav() {
+  const item = state.items[state.lbIndex];
+  if (!item) return;
+  const res = await apiFetch(`/api/media/${item.id}`, {
+    method: 'PATCH',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({ is_favorite: !item.is_favorite })
+  });
+  state.items[state.lbIndex] = await res.json();
+  renderLightbox();
+  loadView();
+}
+
+async function trashCurrent() {
+  const item = state.items[state.lbIndex];
+  if (!item) return;
+  if (state.view === 'trash') {
+    await apiFetch(`/api/media/${item.id}`, { method: 'DELETE' });
+    showSnackbar('Permanently deleted');
+  } else {
+    await apiFetch(`/api/media/${item.id}`, {
+      method: 'PATCH',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ is_trashed: true })
+    });
+    showSnackbar('Moved to Trash');
+  }
+  closeLightbox();
+  await Promise.all([loadView(), loadSpecs()]);
+}
+
+function onKeyDown(e) {
+  const lb = document.getElementById('lightbox');
+  if (!lb.open) return;
+  if (e.key === 'ArrowLeft') navLightbox(-1);
+  else if (e.key === 'ArrowRight') navLightbox(1);
+  else if (e.key === 'i') toggleInfoPanel();
+}
+
+/* Upload & Drag-Drop */
+function setupDragDrop() {
+  const overlay = document.getElementById('dropOverlay');
+  let dragDepth = 0;
+  window.addEventListener('dragenter', e => {
+    if (!state.user) return;
+    e.preventDefault();
+    dragDepth++;
+    overlay.classList.add('active');
+  });
+  window.addEventListener('dragleave', e => {
+    if (!state.user) return;
+    e.preventDefault();
+    dragDepth = Math.max(0, dragDepth - 1);
+    if (dragDepth === 0) overlay.classList.remove('active');
+  });
+  window.addEventListener('dragover', e => e.preventDefault());
+  window.addEventListener('drop', e => {
+    if (!state.user) return;
+    e.preventDefault();
+    dragDepth = 0;
+    overlay.classList.remove('active');
+    if (e.dataTransfer && e.dataTransfer.files.length) handleFiles(e.dataTransfer.files);
+  });
+}
+
+async function handleFiles(fileList) {
+  if (!fileList || !fileList.length) return;
+  const form = new FormData();
+  for (const f of fileList) form.append('file', f);
+  document.getElementById('uploadProgress').classList.add('active');
+  try {
+    const res = await apiFetch('/api/media/upload', { method: 'POST', body: form });
+    const data = await res.json();
+    const okCount = (data.uploaded || []).length;
+    const errCount = (data.errors || []).length;
+    showSnackbar(`Uploaded ${okCount} item(s)` + (errCount ? ` (${errCount} skipped)` : ''));
+    await Promise.all([loadView(), loadSpecs()]);
+  } catch (e) {
+    showSnackbar('Upload failed');
+  } finally {
+    document.getElementById('uploadProgress').classList.remove('active');
+  }
+}
+
+async function triggerScan() {
+  await apiFetch('/api/media/scan', { method: 'POST' });
+  showSnackbar('Scanning media library...');
+  setTimeout(() => { loadView(); loadSpecs(); }, 1500);
+}
+
+/* Helpers */
+function showSnackbar(msg) {
+  const s = document.getElementById('snackbar');
+  s.textContent = msg;
+  s.classList.add('show');
+  setTimeout(() => s.classList.remove('show'), 3200);
+}
+
+function formatDateGroup(iso) {
+  const d = new Date(iso);
+  if (isNaN(d)) return 'Unknown Date';
+  const now = new Date();
+  const today = new Date(now.getFullYear(), now.getMonth(), now.getDate());
+  const target = new Date(d.getFullYear(), d.getMonth(), d.getDate());
+  const diffDays = Math.round((today - target) / 86400000);
+  if (diffDays === 0) return 'Today';
+  if (diffDays === 1) return 'Yesterday';
+  return d.toLocaleDateString(undefined, { weekday: 'short', month: 'short', day: 'numeric', year: 'numeric' });
+}
+
+function formatDuration(sec) {
+  const m = Math.floor(sec / 60);
+  const s = Math.floor(sec % 60);
+  return `${m}:${s.toString().padStart(2, '0')}`;
+}
+
+function formatBytes(b) {
+  if (!b) return '0 B';
+  const units = ['B', 'KB', 'MB', 'GB', 'TB'];
+  const i = Math.floor(Math.log(b) / Math.log(1024));
+  return `${(b / Math.pow(1024, i)).toFixed(i > 1 ? 2 : 0)} ${units[i]}`;
+}
+
+function escapeHtml(str) {
+  return String(str).replace(/[&<>"']/g, c => ({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c]));
+}
+
+init();
+</script>
+</body>
+</html>

@@ -1,0 +1,550 @@
+use crate::db::Database;
+use crate::models::{MediaItem, MediaKind};
+use anyhow::Result;
+use chrono::{DateTime, NaiveDateTime, Utc};
+use exif::{In, Tag, Value};
+use image::codecs::jpeg::JpegEncoder;
+use image::imageops::FilterType;
+use sha2::{Digest, Sha256};
+use std::fs::File;
+use std::io::{BufReader, Read};
+use std::path::{Path, PathBuf};
+use std::process::Command;
+use std::sync::Arc;
+use tokio::sync::Semaphore;
+use tracing::{debug, info, warn};
+use uuid::Uuid;
+use walkdir::WalkDir;
+
+#[derive(Clone)]
+pub struct MediaEngine {
+    pub db: Database,
+    pub media_dir: PathBuf,
+    pub thumb_dir: PathBuf,
+    pub thumb_max_px: u32,
+    pub thumb_jpeg_quality: u8,
+    pub ffmpeg_available: bool,
+    pub thumb_semaphore: Arc<Semaphore>,
+}
+
+#[derive(Default)]
+struct ExifMeta {
+    taken_at: Option<String>,
+    camera_make: Option<String>,
+    camera_model: Option<String>,
+    lens: Option<String>,
+    iso: Option<i32>,
+    aperture: Option<String>,
+    shutter_speed: Option<String>,
+    focal_length: Option<String>,
+    gps_lat: Option<f64>,
+    gps_lon: Option<f64>,
+    orientation: u32,
+}
+
+impl MediaEngine {
+    pub fn new(
+        db: Database,
+        media_dir: PathBuf,
+        thumb_dir: PathBuf,
+        thumb_max_px: u32,
+        thumb_jpeg_quality: u8,
+        thumb_concurrency: usize,
+        ffmpeg_available: bool,
+    ) -> Result<Self> {
+        std::fs::create_dir_all(&media_dir)?;
+        std::fs::create_dir_all(&thumb_dir)?;
+        Ok(Self {
+            db,
+            media_dir,
+            thumb_dir,
+            thumb_max_px,
+            thumb_jpeg_quality: thumb_jpeg_quality.clamp(10, 100),
+            ffmpeg_available,
+            thumb_semaphore: Arc::new(Semaphore::new(thumb_concurrency.max(1))),
+        })
+    }
+
+    pub fn thumb_path(&self, sha256: &str) -> PathBuf {
+        let prefix = &sha256[..2.min(sha256.len())];
+        self.thumb_dir.join(prefix).join(format!("{}.jpg", sha256))
+    }
+
+    pub fn original_path(&self, relative_path: &str) -> PathBuf {
+        self.media_dir.join(relative_path)
+    }
+
+    /// Ingest an uploaded file from a temporary path into the managed media library.
+    pub async fn ingest_uploaded_file(
+        &self,
+        temp_path: PathBuf,
+        original_filename: String,
+        mime_hint: Option<String>,
+    ) -> Result<MediaItem> {
+        let ext = Path::new(&original_filename)
+            .extension()
+            .and_then(|e| e.to_str())
+            .unwrap_or("")
+            .to_lowercase();
+
+        let kind = classify_extension(&ext).ok_or_else(|| {
+            anyhow::anyhow!("Unsupported media file extension: .{}", ext)
+        })?;
+
+        let sha256 = tokio::task::spawn_blocking({
+            let p = temp_path.clone();
+            move || compute_sha256(&p)
+        })
+        .await??;
+
+        // Deduplicate by SHA-256
+        if let Some(existing) = self.db.get_by_sha256(&sha256)? {
+            let _ = tokio::fs::remove_file(&temp_path).await;
+            return Ok(existing);
+        }
+
+        let safe_name = sanitize_filename(&original_filename);
+        let now = Utc::now();
+        let rel_dir = format!("{}/{}", now.format("%Y"), now.format("%m"));
+        let dest_dir = self.media_dir.join(&rel_dir);
+        tokio::fs::create_dir_all(&dest_dir).await?;
+
+        let mut dest_name = safe_name.clone();
+        let mut dest_path = dest_dir.join(&dest_name);
+        if dest_path.exists() {
+            dest_name = format!("{}_{}", &sha256[..8], safe_name);
+            dest_path = dest_dir.join(&dest_name);
+        }
+
+        if let Err(_) = tokio::fs::rename(&temp_path, &dest_path).await {
+            tokio::fs::copy(&temp_path, &dest_path).await?;
+            let _ = tokio::fs::remove_file(&temp_path).await;
+        }
+
+        let rel_path = format!("{}/{}", rel_dir, dest_name);
+        self.index_file_at(dest_path, rel_path, safe_name, sha256, kind, mime_hint)
+            .await
+    }
+
+    /// Index a file that already resides inside `media_dir`.
+    pub async fn index_existing_file(&self, full_path: PathBuf) -> Result<Option<MediaItem>> {
+        let rel_path = full_path
+            .strip_prefix(&self.media_dir)?
+            .to_string_lossy()
+            .replace('\\', "/");
+
+        if let Some(existing) = self.db.get_by_relative_path(&rel_path)? {
+            return Ok(Some(existing));
+        }
+
+        let ext = full_path
+            .extension()
+            .and_then(|e| e.to_str())
+            .unwrap_or("")
+            .to_lowercase();
+
+        let Some(kind) = classify_extension(&ext) else {
+            return Ok(None);
+        };
+
+        let sha256 = tokio::task::spawn_blocking({
+            let p = full_path.clone();
+            move || compute_sha256(&p)
+        })
+        .await??;
+
+        if let Some(existing) = self.db.get_by_sha256(&sha256)? {
+            return Ok(Some(existing));
+        }
+
+        let filename = full_path
+            .file_name()
+            .and_then(|n| n.to_str())
+            .unwrap_or("media")
+            .to_string();
+
+        let item = self
+            .index_file_at(full_path, rel_path, filename, sha256, kind, None)
+            .await?;
+        Ok(Some(item))
+    }
+
+    async fn index_file_at(
+        &self,
+        full_path: PathBuf,
+        rel_path: String,
+        filename: String,
+        sha256: String,
+        kind: MediaKind,
+        mime_hint: Option<String>,
+    ) -> Result<MediaItem> {
+        let _permit = self.thumb_semaphore.acquire().await?;
+
+        let thumb_path = self.thumb_path(&sha256);
+        let thumb_max_px = self.thumb_max_px;
+        let thumb_jpeg_quality = self.thumb_jpeg_quality;
+        let ffmpeg_available = self.ffmpeg_available;
+
+        let item = tokio::task::spawn_blocking(move || -> Result<MediaItem> {
+            let meta = std::fs::metadata(&full_path)?;
+            let size_bytes = meta.len() as i64;
+            let file_mtime = meta
+                .modified()
+                .ok()
+                .map(|t| DateTime::<Utc>::from(t).to_rfc3339())
+                .unwrap_or_else(|| Utc::now().to_rfc3339());
+
+            let mime_type = mime_hint
+                .filter(|m| !m.is_empty() && m != "application/octet-stream")
+                .unwrap_or_else(|| {
+                    mime_guess::from_path(&full_path)
+                        .first_or_octet_stream()
+                        .to_string()
+                });
+
+            let mut width: Option<i32> = None;
+            let mut height: Option<i32> = None;
+            let mut duration_secs: Option<f64> = None;
+            let mut has_thumb = false;
+            let mut exif_meta = ExifMeta::default();
+
+            match kind {
+                MediaKind::Photo => {
+                    exif_meta = read_exif(&full_path);
+                    match generate_photo_thumbnail(&full_path, &thumb_path, thumb_max_px, thumb_jpeg_quality, exif_meta.orientation) {
+                        Ok((w, h)) => {
+                            width = Some(w as i32);
+                            height = Some(h as i32);
+                            has_thumb = true;
+                        }
+                        Err(e) => {
+                            warn!("Thumbnail generation failed for {:?}: {}", full_path, e);
+                        }
+                    }
+                }
+                MediaKind::Video => {
+                    if ffmpeg_available {
+                        if let Some((w, h, dur)) = probe_video(&full_path) {
+                            width = w;
+                            height = h;
+                            duration_secs = dur;
+                        }
+                        if generate_video_thumbnail(&full_path, &thumb_path, thumb_max_px) {
+                            has_thumb = true;
+                        }
+                    }
+                }
+            }
+
+            let taken_at = exif_meta.taken_at.unwrap_or(file_mtime);
+            let created_at = Utc::now().to_rfc3339();
+
+            Ok(MediaItem {
+                id: Uuid::new_v4().to_string(),
+                sha256,
+                filename,
+                relative_path: rel_path,
+                mime_type,
+                kind,
+                size_bytes,
+                width,
+                height,
+                duration_secs,
+                taken_at,
+                created_at,
+                camera_make: exif_meta.camera_make,
+                camera_model: exif_meta.camera_model,
+                lens: exif_meta.lens,
+                iso: exif_meta.iso,
+                aperture: exif_meta.aperture,
+                shutter_speed: exif_meta.shutter_speed,
+                focal_length: exif_meta.focal_length,
+                gps_lat: exif_meta.gps_lat,
+                gps_lon: exif_meta.gps_lon,
+                has_thumb,
+                is_favorite: false,
+                is_trashed: false,
+                caption: None,
+            })
+        })
+        .await??;
+
+        self.db.insert_media(&item)?;
+        Ok(item)
+    }
+
+    /// Walk `media_dir` and index any new media files.
+    pub async fn scan_directory(&self) -> Result<usize> {
+        let dir = self.media_dir.clone();
+        let files: Vec<PathBuf> = tokio::task::spawn_blocking(move || {
+            WalkDir::new(&dir)
+                .follow_links(false)
+                .into_iter()
+                .filter_map(|e| e.ok())
+                .filter(|e| e.file_type().is_file())
+                .map(|e| e.into_path())
+                .filter(|p| {
+                    !p.file_name()
+                        .and_then(|n| n.to_str())
+                        .map(|n| n.starts_with('.'))
+                        .unwrap_or(false)
+                })
+                .collect()
+        })
+        .await?;
+
+        let mut indexed = 0;
+        for path in files {
+            match self.index_existing_file(path.clone()).await {
+                Ok(Some(_)) => {
+                    // Only count newly inserted? index_existing_file returns Some for existing too,
+                    // which is fine for debug logging.
+                    indexed += 1;
+                }
+                Ok(None) => {}
+                Err(e) => {
+                    debug!("Skipped {:?}: {}", path, e);
+                }
+            }
+        }
+        info!("Directory scan complete ({} media files checked)", indexed);
+        Ok(indexed)
+    }
+}
+
+pub fn classify_extension(ext: &str) -> Option<MediaKind> {
+    match ext.to_lowercase().as_str() {
+        "jpg" | "jpeg" | "png" | "webp" | "gif" | "bmp" | "tif" | "tiff" => Some(MediaKind::Photo),
+        "mp4" | "mov" | "mkv" | "webm" | "avi" | "m4v" => Some(MediaKind::Video),
+        _ => None,
+    }
+}
+
+fn sanitize_filename(name: &str) -> String {
+    let base = Path::new(name)
+        .file_name()
+        .and_then(|n| n.to_str())
+        .unwrap_or("upload");
+    let cleaned: String = base
+        .chars()
+        .map(|c| {
+            if c.is_ascii_alphanumeric() || matches!(c, '.' | '-' | '_') {
+                c
+            } else {
+                '_'
+            }
+        })
+        .collect();
+    if cleaned.is_empty() {
+        "upload.bin".to_string()
+    } else {
+        cleaned
+    }
+}
+
+fn compute_sha256(path: &Path) -> Result<String> {
+    let file = File::open(path)?;
+    let mut reader = BufReader::with_capacity(64 * 1024, file);
+    let mut hasher = Sha256::new();
+    let mut buf = [0u8; 64 * 1024];
+    loop {
+        let n = reader.read(&mut buf)?;
+        if n == 0 {
+            break;
+        }
+        hasher.update(&buf[..n]);
+    }
+    Ok(hex::encode(hasher.finalize()))
+}
+
+fn read_exif(path: &Path) -> ExifMeta {
+    let mut meta = ExifMeta {
+        orientation: 1,
+        ..Default::default()
+    };
+
+    let Ok(file) = File::open(path) else {
+        return meta;
+    };
+    let mut bufreader = BufReader::new(&file);
+    let Ok(exif) = exif::Reader::new().read_from_container(&mut bufreader) else {
+        return meta;
+    };
+
+    if let Some(f) = exif.get_field(Tag::DateTimeOriginal, In::PRIMARY) {
+        meta.taken_at = parse_exif_datetime(&f.display_value().to_string());
+    } else if let Some(f) = exif.get_field(Tag::DateTime, In::PRIMARY) {
+        meta.taken_at = parse_exif_datetime(&f.display_value().to_string());
+    }
+
+    if let Some(f) = exif.get_field(Tag::Make, In::PRIMARY) {
+        meta.camera_make = Some(clean_exif_str(&f.display_value().to_string()));
+    }
+    if let Some(f) = exif.get_field(Tag::Model, In::PRIMARY) {
+        meta.camera_model = Some(clean_exif_str(&f.display_value().to_string()));
+    }
+    if let Some(f) = exif.get_field(Tag::LensModel, In::PRIMARY) {
+        meta.lens = Some(clean_exif_str(&f.display_value().to_string()));
+    }
+    if let Some(f) = exif.get_field(Tag::PhotographicSensitivity, In::PRIMARY) {
+        if let Value::Short(ref v) = f.value {
+            meta.iso = v.first().map(|&x| x as i32);
+        }
+    }
+    if let Some(f) = exif.get_field(Tag::FNumber, In::PRIMARY) {
+        meta.aperture = Some(format!("f/{}", f.display_value()));
+    }
+    if let Some(f) = exif.get_field(Tag::ExposureTime, In::PRIMARY) {
+        meta.shutter_speed = Some(format!("{} s", f.display_value()));
+    }
+    if let Some(f) = exif.get_field(Tag::FocalLength, In::PRIMARY) {
+        meta.focal_length = Some(format!("{} mm", f.display_value()));
+    }
+    if let Some(f) = exif.get_field(Tag::Orientation, In::PRIMARY) {
+        if let Value::Short(ref v) = f.value {
+            if let Some(&o) = v.first() {
+                meta.orientation = o as u32;
+            }
+        }
+    }
+
+    meta.gps_lat = parse_gps_coord(
+        exif.get_field(Tag::GPSLatitude, In::PRIMARY),
+        exif.get_field(Tag::GPSLatitudeRef, In::PRIMARY),
+    );
+    meta.gps_lon = parse_gps_coord(
+        exif.get_field(Tag::GPSLongitude, In::PRIMARY),
+        exif.get_field(Tag::GPSLongitudeRef, In::PRIMARY),
+    );
+
+    meta
+}
+
+fn clean_exif_str(s: &str) -> String {
+    s.trim().trim_matches('"').trim().to_string()
+}
+
+fn parse_exif_datetime(s: &str) -> Option<String> {
+    let cleaned = clean_exif_str(s);
+    NaiveDateTime::parse_from_str(&cleaned, "%Y-%m-%d %H:%M:%S")
+        .or_else(|_| NaiveDateTime::parse_from_str(&cleaned, "%Y:%m:%d %H:%M:%S"))
+        .ok()
+        .map(|dt| DateTime::<Utc>::from_naive_utc_and_offset(dt, Utc).to_rfc3339())
+}
+
+fn parse_gps_coord(
+    coord_field: Option<&exif::Field>,
+    ref_field: Option<&exif::Field>,
+) -> Option<f64> {
+    let coord = coord_field?;
+    if let Value::Rational(ref rationals) = coord.value {
+        if rationals.len() >= 3 {
+            let deg = rationals[0].to_f64();
+            let min = rationals[1].to_f64();
+            let sec = rationals[2].to_f64();
+            let mut val = deg + min / 60.0 + sec / 3600.0;
+            if let Some(r) = ref_field {
+                let s = r.display_value().to_string();
+                if s.contains('S') || s.contains('W') {
+                    val = -val;
+                }
+            }
+            if val.is_finite() {
+                return Some(val);
+            }
+        }
+    }
+    None
+}
+
+fn generate_photo_thumbnail(
+    src: &Path,
+    dest: &Path,
+    max_px: u32,
+    jpeg_quality: u8,
+    orientation: u32,
+) -> Result<(u32, u32)> {
+    let img = image::open(src)?;
+    let img = apply_exif_orientation(img, orientation);
+    let orig_w = img.width();
+    let orig_h = img.height();
+
+    if let Some(parent) = dest.parent() {
+        std::fs::create_dir_all(parent)?;
+    }
+
+    let thumb = if orig_w > max_px || orig_h > max_px {
+        img.resize(max_px, max_px, FilterType::Triangle)
+    } else {
+        img
+    };
+
+    let rgb = thumb.to_rgb8();
+    let out = File::create(dest)?;
+    let mut encoder = JpegEncoder::new_with_quality(out, jpeg_quality);
+    encoder.encode_image(&rgb)?;
+
+    Ok((orig_w, orig_h))
+}
+
+fn apply_exif_orientation(img: image::DynamicImage, orientation: u32) -> image::DynamicImage {
+    match orientation {
+        2 => img.fliph(),
+        3 => img.rotate180(),
+        4 => img.flipv(),
+        5 => img.rotate90().fliph(),
+        6 => img.rotate90(),
+        7 => img.rotate270().fliph(),
+        8 => img.rotate270(),
+        _ => img,
+    }
+}
+
+fn probe_video(src: &Path) -> Option<(Option<i32>, Option<i32>, Option<f64>)> {
+    let out = Command::new("ffprobe")
+        .args([
+            "-v",
+            "quiet",
+            "-print_format",
+            "json",
+            "-show_streams",
+            "-show_format",
+        ])
+        .arg(src)
+        .output()
+        .ok()?;
+    if !out.status.success() {
+        return None;
+    }
+    let val: serde_json::Value = serde_json::from_slice(&out.stdout).ok()?;
+    let dur = val["format"]["duration"]
+        .as_str()
+        .and_then(|s| s.parse::<f64>().ok());
+    let mut width = None;
+    let mut height = None;
+    if let Some(streams) = val["streams"].as_array() {
+        for s in streams {
+            if s["codec_type"] == "video" {
+                width = s["width"].as_i64().map(|x| x as i32);
+                height = s["height"].as_i64().map(|x| x as i32);
+                break;
+            }
+        }
+    }
+    Some((width, height, dur))
+}
+
+fn generate_video_thumbnail(src: &Path, dest: &Path, max_px: u32) -> bool {
+    if let Some(parent) = dest.parent() {
+        let _ = std::fs::create_dir_all(parent);
+    }
+    let scale = format!("scale='min({},iw)':-2", max_px);
+    Command::new("ffmpeg")
+        .args(["-y", "-ss", "00:00:01", "-i"])
+        .arg(src)
+        .args(["-vframes", "1", "-vf", &scale, "-q:v", "4"])
+        .arg(dest)
+        .output()
+        .map(|o| o.status.success() && dest.exists())
+        .unwrap_or(false)
+}

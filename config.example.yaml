@@ -1,0 +1,40 @@
+# Lumina Media Server Configuration
+# Copy this file to config.yaml (or pass --config /path/to/config.yaml) and edit as needed.
+
+server:
+  host: "127.0.0.1"
+  port: 8181
+  # Maximum upload request body size in MiB (1..=65536)
+  max_upload_mb: 4096
+
+storage:
+  # SQLite database, thumbnail cache, and temporary upload staging
+  data_dir: "./data"
+  # Optional separate path for original photos and videos (e.g. external USB/NAS mount)
+  # media_dir: "/mnt/usb3/lumina-media"
+  # thumb_dir: "./data/thumbs"
+  # temp_dir: "./data/tmp"
+  scan_on_startup: true
+
+runtime:
+  # Leave commented to auto-tune from host CPU and RAM, or uncomment to override:
+  # async_workers: 4          # 1..=64
+  # blocking_workers: 4       # 1..=64
+  # thumb_concurrency: 2      # 1..=32
+  # sqlite_cache_kb: 16384    # 1024..=2097152
+  # stream_chunk_bytes: 65536 # 4096..=16777216
+  # thumb_max_px: 400         # 64..=2048
+  thumb_jpeg_quality: 82      # 10..=100
+
+auth:
+  # Session cookie and bearer token lifetime in hours (1..=8760)
+  session_ttl_hours: 168
+  # Argon2id memory cost in KiB (4096..=1048576, default 16384 = 16 MiB)
+  argon2_memory_kib: 16384
+  # Optional declarative user accounts created or synchronized on startup:
+  # bootstrap_users:
+  #   - username: "admin"
+  #     password: "change-me-please"
+  #     display_name: "Administrator"
+  #     is_admin: true
+  #     sync_existing: false
