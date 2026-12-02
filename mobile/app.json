@@ -16,6 +16,7 @@
       }
     },
     "android": {
+      "package": "com.luminaphotos.app",
       "adaptiveIcon": {
         "backgroundColor": "#F8FAFD",
         "foregroundImage": "./assets/android-icon-foreground.png",
