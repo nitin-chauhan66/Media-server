@@ -13,3 +13,5 @@ mobile/web-build/
 mobile/.env*
 mobile/ios/
 mobile/android/
+.agents/
+skills-lock.json

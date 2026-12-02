@@ -14,7 +14,13 @@ import {
   View,
 } from 'react-native';
 import { useSafeAreaInsets } from 'react-native-safe-area-context';
-import { useApp } from '../context/AppContext';
+import {
+  useAppActions,
+  useAppAuth,
+  useLibrary,
+  useTheme,
+  useTransferStatus,
+} from '../context/AppContext';
 import type { GridDensity, ThemePreference } from '../types/media';
 import { formatBytes, formatFullDateTime } from '../utils/format';
 
@@ -24,27 +30,19 @@ interface SettingsModalProps {
 }
 
 export const SettingsModal: React.FC<SettingsModalProps> = ({ visible, onClose }) => {
-  const {
-    colors,
-    user,
-    serverUrl,
-    client,
-    themePref,
-    setThemePref,
-    gridColumns,
-    setGridColumns,
-    backupSettings,
-    backupProgress,
-    updateBackupSettings,
-    triggerBackup,
-    systemSpecs,
-    refreshSpecs,
-    refreshLibrary,
-    signOut,
-  } = useApp();
+  const { colors, themePref, setThemePref } = useTheme();
+  const { user, serverUrl, client } = useAppAuth();
+  const { gridColumns, setGridColumns } = useLibrary();
+  const { backupSettings, backupProgress, systemSpecs } = useTransferStatus();
+  const { updateBackupSettings, triggerBackup, refreshSpecs, refreshLibrary, updateServerUrl, signOut } =
+    useAppActions();
   const insets = useSafeAreaInsets();
 
   const [scanningServer, setScanningServer] = useState(false);
+  const [serverOpen, setServerOpen] = useState(false);
+  const [serverDraft, setServerDraft] = useState(serverUrl ?? '');
+  const [serverBusy, setServerBusy] = useState(false);
+  const [serverError, setServerError] = useState<string | null>(null);
   const [pwOpen, setPwOpen] = useState(false);
   const [currentPw, setCurrentPw] = useState('');
   const [newPw, setNewPw] = useState('');
@@ -53,8 +51,29 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({ visible, onClose }
   useEffect(() => {
     if (visible) {
       refreshSpecs();
+      setServerDraft(serverUrl ?? '');
+      setServerError(null);
+      setServerOpen(false);
     }
-  }, [visible, refreshSpecs]);
+  }, [visible, refreshSpecs, serverUrl]);
+
+  const handleSaveServerUrl = async () => {
+    setServerBusy(true);
+    setServerError(null);
+    try {
+      const result = await updateServerUrl(serverDraft);
+      setServerOpen(false);
+      if (result === 'needs_auth') {
+        onClose();
+      } else {
+        Alert.alert('Server updated', 'Connected to the new server URL.');
+      }
+    } catch (err) {
+      setServerError(err instanceof Error ? err.message : 'Could not reach server');
+    } finally {
+      setServerBusy(false);
+    }
+  };
 
   const handleClearCache = async () => {
     await Image.clearDiskCache();
@@ -126,6 +145,7 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({ visible, onClose }
         <ScrollView
           contentContainerStyle={[styles.scroll, { paddingBottom: insets.bottom + 28 }]}
           showsVerticalScrollIndicator={false}
+          keyboardShouldPersistTaps="handled"
         >
           {/* Account Card */}
           <View style={[styles.card, { backgroundColor: colors.surfaceContainer }]}>
@@ -144,6 +164,66 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({ visible, onClose }
                 </Text>
               </View>
             </View>
+
+            <View style={[styles.divider, { backgroundColor: colors.outlineVariant }]} />
+
+            {serverOpen ? (
+              <View style={{ gap: 10 }}>
+                <Text style={[styles.rowTitle, { color: colors.onSurface }]}>Server URL</Text>
+                <TextInput
+                  value={serverDraft}
+                  onChangeText={setServerDraft}
+                  placeholder="http://192.168.1.100:8181"
+                  placeholderTextColor={colors.outline}
+                  autoCapitalize="none"
+                  autoCorrect={false}
+                  keyboardType="url"
+                  onSubmitEditing={handleSaveServerUrl}
+                  style={[
+                    styles.input,
+                    { color: colors.onSurface, borderColor: colors.outlineVariant, backgroundColor: colors.surface },
+                  ]}
+                />
+                {serverError ? (
+                  <Text style={{ color: colors.error, fontSize: 12 }}>{serverError}</Text>
+                ) : null}
+                <View style={styles.pwActions}>
+                  <Pressable
+                    onPress={() => {
+                      setServerOpen(false);
+                      setServerError(null);
+                      setServerDraft(serverUrl ?? '');
+                    }}
+                    style={{ padding: 8 }}
+                  >
+                    <Text style={{ color: colors.onSurfaceVariant, fontWeight: '600' }}>Cancel</Text>
+                  </Pressable>
+                  <Pressable
+                    onPress={handleSaveServerUrl}
+                    disabled={serverBusy}
+                    style={[styles.pillBtn, { backgroundColor: colors.primary }]}
+                  >
+                    <Text style={[styles.pillBtnText, { color: colors.onPrimary }]}>
+                      {serverBusy ? 'Connecting...' : 'Save & Connect'}
+                    </Text>
+                  </Pressable>
+                </View>
+              </View>
+            ) : (
+              <Pressable
+                onPress={() => {
+                  setServerDraft(serverUrl ?? '');
+                  setServerError(null);
+                  setServerOpen(true);
+                }}
+                style={styles.inlineBtn}
+              >
+                <MaterialIcons name="dns" size={18} color={colors.primary} />
+                <Text style={[styles.inlineBtnText, { color: colors.primary }]}>
+                  Change server URL
+                </Text>
+              </Pressable>
+            )}
           </View>
 
           {/* Auto-Backup Section */}
@@ -459,6 +539,7 @@ const styles = StyleSheet.create({
   },
   card: {
     borderRadius: 20,
+    borderCurve: 'continuous',
     padding: 16,
   },
   accountRow: {

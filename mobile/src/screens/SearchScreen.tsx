@@ -1,21 +1,47 @@
 import { MaterialIcons } from '@expo/vector-icons';
-import React, { useMemo, useState } from 'react';
+import React, { useDeferredValue, useMemo, useState } from 'react';
 import { Pressable, ScrollView, StyleSheet, Text, TextInput, View } from 'react-native';
 import { useSafeAreaInsets } from 'react-native-safe-area-context';
 import { MediaTimelineGrid } from '../components/MediaTimelineGrid';
-import { useApp } from '../context/AppContext';
+import { useLibrary, useTheme } from '../context/AppContext';
+import type { MediaItem } from '../types/media';
 import { formatMonthBubble } from '../utils/format';
 
 type FilterChip = 'all' | 'photo' | 'video' | 'favorites';
 
+const FILTER_CHIPS = [
+  { key: 'all', label: 'All', icon: 'collections' },
+  { key: 'photo', label: 'Photos', icon: 'photo' },
+  { key: 'video', label: 'Videos', icon: 'videocam' },
+  { key: 'favorites', label: 'Favorites', icon: 'star' },
+] as const;
+
+function matchesQuery(item: MediaItem, q: string): boolean {
+  if (item.filename.toLowerCase().includes(q)) return true;
+  if (item.caption && item.caption.toLowerCase().includes(q)) return true;
+  if (item.camera_make && item.camera_make.toLowerCase().includes(q)) return true;
+  if (item.camera_model && item.camera_model.toLowerCase().includes(q)) return true;
+  if (item.lens && item.lens.toLowerCase().includes(q)) return true;
+  if (item.taken_at.toLowerCase().includes(q)) return true;
+  if (
+    item.camera_make &&
+    item.camera_model &&
+    `${item.camera_make} ${item.camera_model}`.toLowerCase().includes(q)
+  ) {
+    return true;
+  }
+  return false;
+}
+
 export const SearchScreen: React.FC = () => {
-  const { colors, activeMedia, buckets } = useApp();
+  const { colors } = useTheme();
+  const { activeMedia, buckets } = useLibrary();
   const insets = useSafeAreaInsets();
 
   const [query, setQuery] = useState('');
   const [filter, setFilter] = useState<FilterChip>('all');
+  const deferredQuery = useDeferredValue(query);
 
-  // Non-AI metadata suggestions extracted directly from EXIF & timestamps
   const cameraModels = useMemo(() => {
     const counts = new Map<string, number>();
     for (const item of activeMedia) {
@@ -48,29 +74,17 @@ export const SearchScreen: React.FC = () => {
   }, [buckets]);
 
   const filteredItems = useMemo(() => {
-    const q = query.trim().toLowerCase();
+    const q = deferredQuery.trim().toLowerCase();
     return activeMedia.filter((item) => {
       if (filter === 'photo' && item.kind !== 'photo') return false;
       if (filter === 'video' && item.kind !== 'video') return false;
       if (filter === 'favorites' && !item.is_favorite) return false;
       if (!q) return true;
-
-      const haystack = [
-        item.filename,
-        item.caption,
-        item.camera_make,
-        item.camera_model,
-        item.lens,
-        item.taken_at,
-      ]
-        .filter(Boolean)
-        .join(' ')
-        .toLowerCase();
-      return haystack.includes(q);
+      return matchesQuery(item, q);
     });
-  }, [activeMedia, filter, query]);
+  }, [activeMedia, filter, deferredQuery]);
 
-  const showSuggestions = query.trim() === '' && filter === 'all';
+  const showSuggestions = deferredQuery.trim() === '' && filter === 'all';
 
   return (
     <View style={[styles.root, { backgroundColor: colors.background }]}>
@@ -104,14 +118,7 @@ export const SearchScreen: React.FC = () => {
           showsHorizontalScrollIndicator={false}
           contentContainerStyle={styles.chipsRow}
         >
-          {(
-            [
-              { key: 'all', label: 'All', icon: 'collections' },
-              { key: 'photo', label: 'Photos', icon: 'photo' },
-              { key: 'video', label: 'Videos', icon: 'videocam' },
-              { key: 'favorites', label: 'Favorites', icon: 'star' },
-            ] as const
-          ).map((chip) => {
+          {FILTER_CHIPS.map((chip) => {
             const active = filter === chip.key;
             return (
               <Pressable
@@ -145,7 +152,11 @@ export const SearchScreen: React.FC = () => {
       </View>
 
       {showSuggestions ? (
-        <ScrollView contentContainerStyle={styles.suggestionsScroll}>
+        <ScrollView
+          contentContainerStyle={styles.suggestionsScroll}
+          keyboardShouldPersistTaps="handled"
+          keyboardDismissMode="on-drag"
+        >
           {recentMonths.length > 0 ? (
             <View style={styles.section}>
               <Text style={[styles.sectionTitle, { color: colors.onSurface }]}>Dates</Text>
@@ -227,6 +238,7 @@ const styles = StyleSheet.create({
     alignItems: 'center',
     gap: 10,
     borderRadius: 24,
+    borderCurve: 'continuous',
     paddingHorizontal: 14,
     height: 46,
   },
@@ -245,6 +257,7 @@ const styles = StyleSheet.create({
     paddingHorizontal: 12,
     paddingVertical: 7,
     borderRadius: 18,
+    borderCurve: 'continuous',
     borderWidth: 1,
   },
   chipText: {
@@ -274,6 +287,7 @@ const styles = StyleSheet.create({
     paddingHorizontal: 12,
     paddingVertical: 9,
     borderRadius: 16,
+    borderCurve: 'continuous',
   },
   metaText: {
     fontSize: 13,

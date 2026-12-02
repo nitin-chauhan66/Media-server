@@ -1,9 +1,10 @@
 import { MaterialIcons } from '@expo/vector-icons';
+import { FlashList } from '@shopify/flash-list';
 import { Image } from 'expo-image';
-import React, { useState } from 'react';
+import React, { useCallback, useMemo, useState } from 'react';
 import {
   ActivityIndicator,
-  FlatList,
+  Alert,
   Modal,
   Pressable,
   StyleSheet,
@@ -11,41 +12,118 @@ import {
   TextInput,
   View,
 } from 'react-native';
-import { useApp } from '../context/AppContext';
+import { useSafeAreaInsets } from 'react-native-safe-area-context';
+import { useAppActions, useAppAuth, useLibrary, useTheme } from '../context/AppContext';
+import type { LuminaColors } from '../theme/tokens';
+import type { Album } from '../types/media';
 
 interface AlbumPickerModalProps {
   visible: boolean;
   mediaIds: string[];
+  inline?: boolean;
   onClose: () => void;
   onDone?: (albumName: string, added: number) => void;
 }
 
+const albumKeyExtractor = (a: Album) => a.id;
+
+interface AlbumPickerRowProps {
+  id: string;
+  name: string;
+  itemCount: number;
+  coverMediaId: string | null;
+  coverUrl: string | null;
+  authHeaders: Record<string, string>;
+  colors: LuminaColors;
+  onSelect: (albumId: string, albumName: string) => void;
+}
+
+const AlbumPickerRow = React.memo<AlbumPickerRowProps>(function AlbumPickerRow({
+  id,
+  name,
+  itemCount,
+  coverMediaId,
+  coverUrl,
+  authHeaders,
+  colors,
+  onSelect,
+}) {
+  const handlePress = useCallback(() => onSelect(id, name), [onSelect, id, name]);
+  const imageSource = useMemo(
+    () =>
+      coverUrl && coverMediaId
+        ? {
+            uri: coverUrl,
+            headers: authHeaders,
+            cacheKey: `${coverMediaId}-sm`,
+          }
+        : null,
+    [coverUrl, coverMediaId, authHeaders],
+  );
+
+  return (
+    <Pressable onPress={handlePress} style={styles.albumRow}>
+      <View style={[styles.coverBox, { backgroundColor: colors.surfaceContainer }]}>
+        {imageSource ? (
+          <Image
+            source={imageSource}
+            style={styles.coverImg}
+            contentFit="cover"
+            cachePolicy="memory-disk"
+          />
+        ) : (
+          <MaterialIcons name="photo-album" size={22} color={colors.onSurfaceVariant} />
+        )}
+      </View>
+      <View style={{ flex: 1 }}>
+        <Text style={[styles.albumName, { color: colors.onSurface }]} numberOfLines={1}>
+          {name}
+        </Text>
+        <Text style={[styles.albumCount, { color: colors.onSurfaceVariant }]}>
+          {itemCount} item{itemCount === 1 ? '' : 's'}
+        </Text>
+      </View>
+    </Pressable>
+  );
+});
+
 export const AlbumPickerModal: React.FC<AlbumPickerModalProps> = ({
   visible,
   mediaIds,
+  inline = false,
   onClose,
   onDone,
 }) => {
-  const { albums, colors, client, createAlbum, addItemsToAlbum } = useApp();
+  const { colors } = useTheme();
+  const { client } = useAppAuth();
+  const { albums } = useLibrary();
+  const { createAlbum, addItemsToAlbum } = useAppActions();
+  const insets = useSafeAreaInsets();
+
   const [creating, setCreating] = useState(false);
   const [newName, setNewName] = useState('');
   const [busy, setBusy] = useState(false);
 
-  const authHeaders = client.getAuthHeaders();
+  const authHeaders = useMemo(() => client.getAuthHeaders(), [client]);
 
-  const handleSelectAlbum = async (albumId: string, albumName: string) => {
-    if (busy) return;
-    setBusy(true);
-    try {
-      const added = await addItemsToAlbum(albumId, mediaIds);
-      onDone?.(albumName, added);
-      onClose();
-    } finally {
-      setBusy(false);
-    }
-  };
+  const handleSelectAlbum = useCallback(
+    async (albumId: string, albumName: string) => {
+      if (busy) return;
+      setBusy(true);
+      try {
+        const added = await addItemsToAlbum(albumId, mediaIds);
+        onDone?.(albumName, added);
+        onClose();
+      } catch (err) {
+        Alert.alert('Could not add to album', err instanceof Error ? err.message : 'Request failed');
+      } finally {
+        setBusy(false);
+      }
+    },
+    [busy, addItemsToAlbum, mediaIds, onDone, onClose],
+  );
 
-  const handleCreateAndAdd = async () => {
+  const handleCreateAndAdd = useCallback(async () => {
     const trimmed = newName.trim();
     if (!trimmed || busy) return;
     setBusy(true);
@@ -56,116 +134,137 @@ export const AlbumPickerModal: React.FC<AlbumPickerModalProps> = ({
       setCreating(false);
       onDone?.(created.name, added);
       onClose();
+    } catch (err) {
+      Alert.alert('Could not create album', err instanceof Error ? err.message : 'Request failed');
     } finally {
       setBusy(false);
     }
-  };
+  }, [newName, busy, createAlbum, addItemsToAlbum, mediaIds, onDone, onClose]);
+
+  const renderAlbumItem = useCallback(
+    ({ item }: { item: Album }) => (
+      <AlbumPickerRow
+        id={item.id}
+        name={item.name}
+        itemCount={item.item_count}
+        coverMediaId={item.cover_media_id}
+        coverUrl={item.cover_media_id ? client.getThumbUrl(item.cover_media_id, 'sm') : null}
+        authHeaders={authHeaders}
+        colors={colors}
+        onSelect={handleSelectAlbum}
+      />
+    ),
+    [client, authHeaders, colors, handleSelectAlbum],
+  );
+
+  const emptyList = useMemo(
+    () => (
+      <Text style={[styles.empty, { color: colors.onSurfaceVariant }]}>
+        No albums yet. Tap &quot;New album&quot; above.
+      </Text>
+    ),
+    [colors.onSurfaceVariant],
+  );
+
+  if (inline && !visible) {
+    return null;
+  }
+
+  const sheetContent = (
+    <Pressable style={[styles.backdrop, { backgroundColor: colors.scrim }]} onPress={onClose}>
+      <Pressable
+        style={[
+          styles.sheet,
+          {
+            backgroundColor: colors.surface,
+            paddingBottom: Math.max(insets.bottom, 20),
+          },
+        ]}
+        onPress={(e) => e.stopPropagation()}
+      >
+        <View style={styles.header}>
+          <Text style={[styles.title, { color: colors.onSurface }]}>
+            Add {mediaIds.length} item{mediaIds.length === 1 ? '' : 's'} to album
+          </Text>
+          <Pressable onPress={onClose} hitSlop={10}>
+            <MaterialIcons name="close" size={22} color={colors.onSurfaceVariant} />
+          </Pressable>
+        </View>
+
+        {creating ? (
+          <View style={[styles.createBox, { backgroundColor: colors.surfaceContainer }]}>
+            <TextInput
+              value={newName}
+              onChangeText={setNewName}
+              placeholder="Album title"
+              placeholderTextColor={colors.onSurfaceVariant}
+              style={[styles.input, { color: colors.onSurface, borderColor: colors.outlineVariant }]}
+              autoFocus
+              onSubmitEditing={handleCreateAndAdd}
+            />
+            <View style={styles.createActions}>
+              <Pressable onPress={() => setCreating(false)} style={styles.textBtn}>
+                <Text style={{ color: colors.onSurfaceVariant, fontWeight: '600' }}>Cancel</Text>
+              </Pressable>
+              <Pressable
+                onPress={handleCreateAndAdd}
+                style={[styles.primaryBtn, { backgroundColor: colors.primary }]}
+              >
+                <Text style={{ color: colors.onPrimary, fontWeight: '600' }}>Create & Add</Text>
+              </Pressable>
+            </View>
+          </View>
+        ) : (
+          <Pressable
+            onPress={() => setCreating(true)}
+            style={[styles.newRow, { borderBottomColor: colors.outlineVariant }]}
+          >
+            <View style={[styles.newIcon, { backgroundColor: colors.primaryContainer }]}>
+              <MaterialIcons name="add" size={22} color={colors.onPrimaryContainer} />
+            </View>
+            <Text style={[styles.newText, { color: colors.primary }]}>New album</Text>
+          </Pressable>
+        )}
+
+        {busy ? (
+          <View style={styles.loader}>
+            <ActivityIndicator color={colors.primary} />
+          </View>
+        ) : (
+          <View style={styles.listContainer}>
+            <FlashList
+              data={albums}
+              keyExtractor={albumKeyExtractor}
+              extraData={colors}
+              ListEmptyComponent={emptyList}
+              renderItem={renderAlbumItem}
+            />
+          </View>
+        )}
+      </Pressable>
+    </Pressable>
+  );
+
+  if (inline) {
+    return <View style={styles.inlineOverlay}>{sheetContent}</View>;
+  }
 
   return (
     <Modal visible={visible} transparent animationType="slide" onRequestClose={onClose}>
-      <Pressable style={[styles.backdrop, { backgroundColor: colors.scrim }]} onPress={onClose}>
-        <Pressable
-          style={[styles.sheet, { backgroundColor: colors.surface }]}
-          onPress={(e) => e.stopPropagation()}
-        >
-          <View style={styles.header}>
-            <Text style={[styles.title, { color: colors.onSurface }]}>
-              Add {mediaIds.length} item{mediaIds.length === 1 ? '' : 's'} to album
-            </Text>
-            <Pressable onPress={onClose} hitSlop={10}>
-              <MaterialIcons name="close" size={22} color={colors.onSurfaceVariant} />
-            </Pressable>
-          </View>
-
-          {creating ? (
-            <View style={[styles.createBox, { backgroundColor: colors.surfaceContainer }]}>
-              <TextInput
-                value={newName}
-                onChangeText={setNewName}
-                placeholder="Album title"
-                placeholderTextColor={colors.onSurfaceVariant}
-                style={[styles.input, { color: colors.onSurface, borderColor: colors.outlineVariant }]}
-                autoFocus
-                onSubmitEditing={handleCreateAndAdd}
-              />
-              <View style={styles.createActions}>
-                <Pressable onPress={() => setCreating(false)} style={styles.textBtn}>
-                  <Text style={{ color: colors.onSurfaceVariant, fontWeight: '600' }}>Cancel</Text>
-                </Pressable>
-                <Pressable
-                  onPress={handleCreateAndAdd}
-                  style={[styles.primaryBtn, { backgroundColor: colors.primary }]}
-                >
-                  <Text style={{ color: colors.onPrimary, fontWeight: '600' }}>Create & Add</Text>
-                </Pressable>
-              </View>
-            </View>
-          ) : (
-            <Pressable
-              onPress={() => setCreating(true)}
-              style={[styles.newRow, { borderBottomColor: colors.outlineVariant }]}
-            >
-              <View style={[styles.newIcon, { backgroundColor: colors.primaryContainer }]}>
-                <MaterialIcons name="add" size={22} color={colors.onPrimaryContainer} />
-              </View>
-              <Text style={[styles.newText, { color: colors.primary }]}>New album</Text>
-            </Pressable>
-          )}
-
-          {busy ? (
-            <View style={styles.loader}>
-              <ActivityIndicator color={colors.primary} />
-            </View>
-          ) : (
-            <FlatList
-              data={albums}
-              keyExtractor={(a) => a.id}
-              style={{ maxHeight: 340 }}
-              ListEmptyComponent={
-                <Text style={[styles.empty, { color: colors.onSurfaceVariant }]}>
-                  No albums yet. Tap "New album" above.
-                </Text>
-              }
-              renderItem={({ item }) => (
-                <Pressable
-                  onPress={() => handleSelectAlbum(item.id, item.name)}
-                  style={styles.albumRow}
-                >
-                  <View style={[styles.coverBox, { backgroundColor: colors.surfaceContainer }]}>
-                    {item.cover_media_id ? (
-                      <Image
-                        source={{
-                          uri: client.getThumbUrl(item.cover_media_id, 'sm'),
-                          headers: authHeaders,
-                          cacheKey: `${item.cover_media_id}-sm`,
-                        }}
-                        style={styles.coverImg}
-                        contentFit="cover"
-                        cachePolicy="memory-disk"
-                      />
-                    ) : (
-                      <MaterialIcons name="photo-album" size={22} color={colors.onSurfaceVariant} />
-                    )}
-                  </View>
-                  <View style={{ flex: 1 }}>
-                    <Text style={[styles.albumName, { color: colors.onSurface }]} numberOfLines={1}>
-                      {item.name}
-                    </Text>
-                    <Text style={[styles.albumCount, { color: colors.onSurfaceVariant }]}>
-                      {item.item_count} item{item.item_count === 1 ? '' : 's'}
-                    </Text>
-                  </View>
-                </Pressable>
-              )}
-            />
-          )}
-        </Pressable>
-      </Pressable>
+      {sheetContent}
     </Modal>
   );
 };
 
 const styles = StyleSheet.create({
+  inlineOverlay: {
+    position: 'absolute',
+    top: 0,
+    right: 0,
+    bottom: 0,
+    left: 0,
+    zIndex: 30,
+  },
   backdrop: {
     flex: 1,
     justifyContent: 'flex-end',
@@ -173,9 +272,9 @@ const styles = StyleSheet.create({
   sheet: {
     borderTopLeftRadius: 24,
     borderTopRightRadius: 24,
+    borderCurve: 'continuous',
     paddingHorizontal: 18,
     paddingTop: 18,
-    paddingBottom: 32,
   },
   header: {
     flexDirection: 'row',
@@ -198,6 +297,7 @@ const styles = StyleSheet.create({
     width: 44,
     height: 44,
     borderRadius: 12,
+    borderCurve: 'continuous',
     alignItems: 'center',
     justifyContent: 'center',
   },
@@ -208,12 +308,14 @@ const styles = StyleSheet.create({
   createBox: {
     padding: 12,
     borderRadius: 16,
+    borderCurve: 'continuous',
     marginBottom: 8,
     gap: 10,
   },
   input: {
     borderWidth: 1,
     borderRadius: 10,
+    borderCurve: 'continuous',
     paddingHorizontal: 12,
     paddingVertical: 10,
     fontSize: 15,
@@ -231,6 +333,10 @@ const styles = StyleSheet.create({
     paddingHorizontal: 16,
     paddingVertical: 9,
     borderRadius: 20,
+    borderCurve: 'continuous',
+  },
+  listContainer: {
+    height: 320,
   },
   albumRow: {
     flexDirection: 'row',
@@ -242,6 +348,7 @@ const styles = StyleSheet.create({
     width: 48,
     height: 48,
     borderRadius: 10,
+    borderCurve: 'continuous',
     overflow: 'hidden',
     alignItems: 'center',
     justifyContent: 'center',

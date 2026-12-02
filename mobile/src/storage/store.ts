@@ -1,5 +1,6 @@
 import AsyncStorage from '@react-native-async-storage/async-storage';
 import * as SecureStore from 'expo-secure-store';
+import { Platform } from 'react-native';
 import type {
   Album,
   BackupSettings,
@@ -16,6 +17,7 @@ const KEYS = {
   THEME_PREF: 'lumina_theme_pref_v1',
   GRID_DENSITY: 'lumina_grid_density_v1',
   MEDIA_CACHE: 'lumina_media_cache_v1',
+  MEDIA_CACHE_TRUNCATED: 'lumina_media_cache_truncated_v1',
   ALBUMS_CACHE: 'lumina_albums_cache_v1',
   SYNC_CURSOR: 'lumina_sync_cursor_v1',
   BACKUP_SETTINGS: 'lumina_backup_settings_v1',
@@ -34,26 +36,25 @@ export const DEFAULT_BACKUP_SETTINGS: BackupSettings = {
 };
 
 export async function getAuthToken(): Promise<string | null> {
-  try {
-    return await SecureStore.getItemAsync(SECURE_TOKEN_KEY);
-  } catch {
-    return await AsyncStorage.getItem(SECURE_TOKEN_KEY);
+  if (Platform.OS === 'web') {
+    return AsyncStorage.getItem(SECURE_TOKEN_KEY);
   }
+  return SecureStore.getItemAsync(SECURE_TOKEN_KEY);
 }
 
 export async function setAuthToken(token: string | null): Promise<void> {
-  try {
-    if (token) {
-      await SecureStore.setItemAsync(SECURE_TOKEN_KEY, token);
-    } else {
-      await SecureStore.deleteItemAsync(SECURE_TOKEN_KEY);
-    }
-  } catch {
+  if (Platform.OS === 'web') {
     if (token) {
       await AsyncStorage.setItem(SECURE_TOKEN_KEY, token);
     } else {
       await AsyncStorage.removeItem(SECURE_TOKEN_KEY);
     }
+    return;
+  }
+  if (token) {
+    await SecureStore.setItemAsync(SECURE_TOKEN_KEY, token);
+  } else {
+    await SecureStore.deleteItemAsync(SECURE_TOKEN_KEY);
   }
 }
 
@@ -119,8 +120,19 @@ export async function getCachedMedia(): Promise<MediaItem[]> {
 }
 
 export async function setCachedMedia(items: MediaItem[]): Promise<void> {
-  const slice = items.slice(0, MAX_CACHED_MEDIA);
-  await AsyncStorage.setItem(KEYS.MEDIA_CACHE, JSON.stringify(slice));
+  const truncated = items.length > MAX_CACHED_MEDIA;
+  const slice = truncated ? items.slice(0, MAX_CACHED_MEDIA) : items;
+  await Promise.all([
+    AsyncStorage.setItem(KEYS.MEDIA_CACHE, JSON.stringify(slice)),
+    truncated
+      ? AsyncStorage.setItem(KEYS.MEDIA_CACHE_TRUNCATED, '1')
+      : AsyncStorage.removeItem(KEYS.MEDIA_CACHE_TRUNCATED),
+  ]);
+}
+
+export async function isMediaCacheTruncated(): Promise<boolean> {
+  const flag = await AsyncStorage.getItem(KEYS.MEDIA_CACHE_TRUNCATED);
+  return flag === '1';
 }
 
 export async function getCachedAlbums(): Promise<Album[]> {
@@ -189,6 +201,7 @@ export async function clearSessionCaches(): Promise<void> {
     setCachedUser(null),
     setSyncCursor(null),
     AsyncStorage.removeItem(KEYS.MEDIA_CACHE),
+    AsyncStorage.removeItem(KEYS.MEDIA_CACHE_TRUNCATED),
     AsyncStorage.removeItem(KEYS.ALBUMS_CACHE),
   ]);
 }

@@ -1,11 +1,11 @@
 import { MaterialIcons } from '@expo/vector-icons';
 import { StatusBar } from 'expo-status-bar';
-import React, { useState } from 'react';
+import React, { useCallback, useState } from 'react';
 import { ActivityIndicator, Pressable, StyleSheet, Text, View } from 'react-native';
 import { GestureHandlerRootView } from 'react-native-gesture-handler';
 import { SafeAreaProvider, useSafeAreaInsets } from 'react-native-safe-area-context';
 import './src/services/backup';
-import { AppProvider, useApp } from './src/context/AppContext';
+import { AppProvider, useAppAuth, useTheme } from './src/context/AppContext';
 import { AlbumsScreen } from './src/screens/AlbumsScreen';
 import { AuthScreen } from './src/screens/AuthScreen';
 import { PhotosScreen } from './src/screens/PhotosScreen';
@@ -13,11 +13,35 @@ import { SearchScreen } from './src/screens/SearchScreen';
 import { SettingsModal } from './src/screens/SettingsModal';
 import type { AppTab } from './src/types/media';
 
+const TABS = [
+  { key: 'photos', label: 'Photos', icon: 'photo' },
+  { key: 'albums', label: 'Library', icon: 'photo-album' },
+  { key: 'search', label: 'Search', icon: 'search' },
+] as const;
+
 const MainShell: React.FC = () => {
-  const { ready, user, colors } = useApp();
+  const { colors } = useTheme();
+  const { ready, user } = useAppAuth();
   const insets = useSafeAreaInsets();
   const [tab, setTab] = useState<AppTab>('photos');
+  const [visitedTabs, setVisitedTabs] = useState<{
+    photos: boolean;
+    albums: boolean;
+    search: boolean;
+  }>({
+    photos: true,
+    albums: false,
+    search: false,
+  });
   const [settingsOpen, setSettingsOpen] = useState(false);
+
+  const handleSelectTab = useCallback((next: AppTab) => {
+    setTab(next);
+    setVisitedTabs((prev) => (prev[next] ? prev : { ...prev, [next]: true }));
+  }, []);
+
+  const openSettings = useCallback(() => setSettingsOpen(true), []);
+  const closeSettings = useCallback(() => setSettingsOpen(false), []);
 
   if (!ready) {
     return (
@@ -42,9 +66,30 @@ const MainShell: React.FC = () => {
       <StatusBar style={colors.isDark ? 'light' : 'dark'} />
 
       <View style={styles.content}>
-        {tab === 'photos' ? <PhotosScreen onOpenSettings={() => setSettingsOpen(true)} /> : null}
-        {tab === 'albums' ? <AlbumsScreen /> : null}
-        {tab === 'search' ? <SearchScreen /> : null}
+        {visitedTabs.photos ? (
+          <View
+            style={[styles.tabPane, tab !== 'photos' && styles.hiddenPane]}
+            pointerEvents={tab === 'photos' ? 'auto' : 'none'}
+          >
+            <PhotosScreen onOpenSettings={openSettings} />
+          </View>
+        ) : null}
+        {visitedTabs.albums ? (
+          <View
+            style={[styles.tabPane, tab !== 'albums' && styles.hiddenPane]}
+            pointerEvents={tab === 'albums' ? 'auto' : 'none'}
+          >
+            <AlbumsScreen />
+          </View>
+        ) : null}
+        {visitedTabs.search ? (
+          <View
+            style={[styles.tabPane, tab !== 'search' && styles.hiddenPane]}
+            pointerEvents={tab === 'search' ? 'auto' : 'none'}
+          >
+            <SearchScreen />
+          </View>
+        ) : null}
       </View>
 
       {/* Material Design 3 Bottom Navigation Bar */}
@@ -58,18 +103,12 @@ const MainShell: React.FC = () => {
           },
         ]}
       >
-        {(
-          [
-            { key: 'photos', label: 'Photos', icon: 'photo' },
-            { key: 'albums', label: 'Library', icon: 'photo-album' },
-            { key: 'search', label: 'Search', icon: 'search' },
-          ] as const
-        ).map((item) => {
+        {TABS.map((item) => {
           const active = tab === item.key;
           return (
             <Pressable
               key={item.key}
-              onPress={() => setTab(item.key)}
+              onPress={() => handleSelectTab(item.key)}
               style={styles.navItem}
             >
               <View
@@ -100,14 +139,14 @@ const MainShell: React.FC = () => {
         })}
       </View>
 
-      <SettingsModal visible={settingsOpen} onClose={() => setSettingsOpen(false)} />
+      <SettingsModal visible={settingsOpen} onClose={closeSettings} />
     </View>
   );
 };
 
 export default function App() {
   return (
-    <GestureHandlerRootView style={{ flex: 1 }}>
+    <GestureHandlerRootView style={styles.root}>
       <SafeAreaProvider>
         <AppProvider>
           <MainShell />
@@ -129,6 +168,12 @@ const styles = StyleSheet.create({
   content: {
     flex: 1,
   },
+  tabPane: {
+    flex: 1,
+  },
+  hiddenPane: {
+    display: 'none',
+  },
   navBar: {
     flexDirection: 'row',
     paddingTop: 8,
@@ -143,6 +188,7 @@ const styles = StyleSheet.create({
     width: 60,
     height: 30,
     borderRadius: 15,
+    borderCurve: 'continuous',
     alignItems: 'center',
     justifyContent: 'center',
   },

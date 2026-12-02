@@ -1,5 +1,5 @@
 import { MaterialIcons } from '@expo/vector-icons';
-import React, { useState } from 'react';
+import React, { useEffect, useState } from 'react';
 import {
   ActivityIndicator,
   KeyboardAvoidingView,
@@ -14,13 +14,15 @@ import {
 import { useSafeAreaInsets } from 'react-native-safe-area-context';
 import { LuminaClient, normalizeServerUrl } from '../api/client';
 import { LuminaLogo } from '../components/LuminaLogo';
-import { useApp } from '../context/AppContext';
+import { useAppActions, useAppAuth, useTheme } from '../context/AppContext';
 
 export const AuthScreen: React.FC = () => {
-  const { colors, serverUrl: initialUrl, connectAndSignIn } = useApp();
+  const { colors } = useTheme();
+  const { serverUrl: initialUrl } = useAppAuth();
+  const { connectAndSignIn } = useAppActions();
   const insets = useSafeAreaInsets();
 
-  const [serverInput, setServerInput] = useState(initialUrl ?? 'http://192.168.1.100:8181');
+  const [serverInput, setServerInput] = useState(initialUrl ?? '');
   const [step, setStep] = useState<'server' | 'login' | 'setup'>('server');
   const [username, setUsername] = useState('');
   const [password, setPassword] = useState('');
@@ -28,6 +30,12 @@ export const AuthScreen: React.FC = () => {
   const [showPassword, setShowPassword] = useState(false);
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState<string | null>(null);
+
+  useEffect(() => {
+    if (initialUrl) {
+      setServerInput(initialUrl);
+    }
+  }, [initialUrl]);
 
   const handleCheckServer = async () => {
     const norm = normalizeServerUrl(serverInput);
@@ -67,14 +75,15 @@ export const AuthScreen: React.FC = () => {
     setBusy(true);
     setError(null);
     try {
-      const client = new LuminaClient(serverInput);
+      const norm = normalizeServerUrl(serverInput);
+      const client = new LuminaClient(norm);
       const res =
         step === 'setup'
           ? await client.setup(cleanUser, password, displayName.trim() || undefined)
           : await client.login(cleanUser, password);
 
       await connectAndSignIn({
-        serverUrl: serverInput,
+        serverUrl: norm,
         token: res.token,
         user: res.user,
       });
@@ -315,6 +324,7 @@ const styles = StyleSheet.create({
   },
   card: {
     borderRadius: 24,
+    borderCurve: 'continuous',
     padding: 22,
     borderWidth: 1,
   },

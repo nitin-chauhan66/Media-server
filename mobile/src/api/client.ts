@@ -11,6 +11,9 @@ import type {
   TimelineBucket,
   UserInfo,
 } from '../types/media';
+import { normalizeServerUrl } from '../utils/url';
+
+export { normalizeServerUrl };
 
 export class ApiError extends Error {
   status: number;
@@ -18,15 +21,6 @@ export class ApiError extends Error {
     super(message);
     this.status = status;
   }
-}
-
-export function normalizeServerUrl(raw: string): string {
-  let trimmed = raw.trim().replace(/\/+$/, '');
-  if (!trimmed) return '';
-  if (!/^https?:\/\//i.test(trimmed)) {
-    trimmed = `http://${trimmed}`;
-  }
-  return trimmed;
 }
 
 export class LuminaClient {
@@ -66,7 +60,11 @@ export class LuminaClient {
     return `${this.baseUrl}/api/media/${encodeURIComponent(id)}/file`;
   }
 
-  private async request<T>(path: string, init: RequestInit = {}): Promise<T> {
+  private async request<T>(
+    path: string,
+    init: RequestInit = {},
+    timeoutMs = 15_000,
+  ): Promise<T> {
     if (!this.baseUrl) {
       throw new ApiError('Server URL is not configured', 0);
     }
@@ -78,10 +76,31 @@ export class LuminaClient {
       headers['Content-Type'] = 'application/json';
     }
 
-    const res = await fetch(`${this.baseUrl}${path}`, {
-      ...init,
-      headers,
-    });
+    const controller = new AbortController();
+    const callerSignal = init.signal;
+    const onCallerAbort = () => controller.abort();
+    if (callerSignal) {
+      if (callerSignal.aborted) controller.abort();
+      else callerSignal.addEventListener('abort', onCallerAbort, { once: true });
+    }
+    const timer = setTimeout(() => controller.abort(), timeoutMs);
+
+    let res: Response;
+    try {
+      res = await fetch(`${this.baseUrl}${path}`, {
+        ...init,
+        headers,
+        signal: controller.signal,
+      });
+    } catch (err) {
+      if (controller.signal.aborted && !callerSignal?.aborted) {
+        throw new ApiError('Request timed out — check server URL and network connection', 0);
+      }
+      throw err;
+    } finally {
+      clearTimeout(timer);
+      callerSignal?.removeEventListener('abort', onCallerAbort);
+    }
 
     const text = await res.text();
     let parsed: unknown = null;

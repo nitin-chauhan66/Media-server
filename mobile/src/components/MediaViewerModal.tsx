@@ -8,26 +8,30 @@ import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react'
 import {
   ActivityIndicator,
   Alert,
-  Dimensions,
   FlatList,
   Modal,
+  type NativeScrollEvent,
+  type NativeSyntheticEvent,
   Pressable,
   ScrollView,
   StyleSheet,
   Text,
   TextInput,
+  useWindowDimensions,
   View,
 } from 'react-native';
 import { Gesture, GestureDetector, GestureHandlerRootView } from 'react-native-gesture-handler';
 import Animated, {
   runOnJS,
+  type SharedValue,
   useAnimatedStyle,
   useSharedValue,
   withSpring,
   withTiming,
 } from 'react-native-reanimated';
 import { useSafeAreaInsets } from 'react-native-safe-area-context';
-import { useApp } from '../context/AppContext';
+import { useAppActions, useAppAuth, useTheme } from '../context/AppContext';
+import type { LuminaColors } from '../theme/tokens';
 import type { MediaItem } from '../types/media';
 import { formatBytes, formatFullDateTime } from '../utils/format';
 import { AlbumPickerModal } from './AlbumPickerModal';
@@ -39,77 +43,73 @@ interface MediaViewerModalProps {
   onClose: () => void;
 }
 
-const { width: SCREEN_W, height: SCREEN_H } = Dimensions.get('window');
+const viewerKeyExtractor = (item: MediaItem) => item.id;
 
 interface PhotoSlideProps {
-  item: MediaItem;
+  sha256: string;
   isActive: boolean;
+  screenW: number;
+  screenH: number;
   previewUrl: string;
   originalUrl: string;
   authHeaders: Record<string, string>;
   onSingleTap: () => void;
   onZoomChange: (zoomed: boolean) => void;
   onDismiss: () => void;
-  backdropOpacity: { value: number };
+  backdropOpacity: SharedValue<number>;
 }
 
-const PhotoSlide: React.FC<PhotoSlideProps> = React.memo(
-  ({
-    item,
-    isActive,
-    previewUrl,
-    originalUrl,
-    authHeaders,
-    onSingleTap,
-    onZoomChange,
-    onDismiss,
-    backdropOpacity,
-  }) => {
-    const scale = useSharedValue(1);
-    const savedScale = useSharedValue(1);
-    const translateX = useSharedValue(0);
-    const translateY = useSharedValue(0);
-    const savedX = useSharedValue(0);
-    const savedY = useSharedValue(0);
-    const dismissY = useSharedValue(0);
+const PhotoSlide = React.memo<PhotoSlideProps>(function PhotoSlide({
+  sha256,
+  isActive,
+  screenW,
+  screenH,
+  previewUrl,
+  originalUrl,
+  authHeaders,
+  onSingleTap,
+  onZoomChange,
+  onDismiss,
+  backdropOpacity,
+}) {
+  const scale = useSharedValue(1);
+  const savedScale = useSharedValue(1);
+  const translateX = useSharedValue(0);
+  const translateY = useSharedValue(0);
+  const savedX = useSharedValue(0);
+  const savedY = useSharedValue(0);
+  const dismissY = useSharedValue(0);
 
-    // Reset zoom when item leaves focus
-    useEffect(() => {
-      if (!isActive) {
-        scale.value = 1;
-        savedScale.value = 1;
-        translateX.value = 0;
-        translateY.value = 0;
-        savedX.value = 0;
-        savedY.value = 0;
-        dismissY.value = 0;
-      }
-    }, [isActive, scale, savedScale, translateX, translateY, savedX, savedY, dismissY]);
+  useEffect(() => {
+    if (!isActive) {
+      scale.set(1);
+      savedScale.set(1);
+      translateX.set(0);
+      translateY.set(0);
+      savedX.set(0);
+      savedY.set(0);
+      dismissY.set(0);
+    }
+  }, [isActive, scale, savedScale, translateX, translateY, savedX, savedY, dismissY]);
 
-    const notifyZoom = useCallback(
-      (z: boolean) => {
-        onZoomChange(z);
-      },
-      [onZoomChange],
-    );
-
+  const composed = useMemo(() => {
     const pinch = Gesture.Pinch()
       .onUpdate((e) => {
-        const next = Math.max(1, Math.min(5, savedScale.value * e.scale));
-        scale.value = next;
+        const next = Math.max(1, Math.min(5, savedScale.get() * e.scale));
+        scale.set(next);
       })
       .onEnd(() => {
-        if (scale.value <= 1.05) {
-          scale.value = withSpring(1);
-          savedScale.value = 1;
-          translateX.value = withSpring(0);
-          translateY.value = withSpring(0);
-          savedX.value = 0;
-          savedY.value = 0;
-          runOnJS(notifyZoom)(false);
+        if (scale.get() <= 1.05) {
+          scale.set(withSpring(1));
+          savedScale.set(1);
+          translateX.set(withSpring(0));
+          translateY.set(withSpring(0));
+          savedX.set(0);
+          savedY.set(0);
+          runOnJS(onZoomChange)(false);
         } else {
-          savedScale.value = scale.value;
-          runOnJS(notifyZoom)(true);
+          savedScale.set(scale.get());
+          runOnJS(onZoomChange)(true);
         }
       });
 
@@ -117,59 +117,62 @@ const PhotoSlide: React.FC<PhotoSlideProps> = React.memo(
       .activeOffsetY([-12, 12])
       .failOffsetX([-18, 18])
       .onUpdate((e) => {
-        if (savedScale.value > 1.05) {
-          const maxX = ((savedScale.value - 1) * SCREEN_W) / 2;
-          const maxY = ((savedScale.value - 1) * SCREEN_H) / 2;
-          translateX.value = Math.max(-maxX, Math.min(maxX, savedX.value + e.translationX));
-          translateY.value = Math.max(-maxY, Math.min(maxY, savedY.value + e.translationY));
+        const currentSavedScale = savedScale.get();
+        if (currentSavedScale > 1.05) {
+          const maxX = ((currentSavedScale - 1) * screenW) / 2;
+          const maxY = ((currentSavedScale - 1) * screenH) / 2;
+          translateX.set(Math.max(-maxX, Math.min(maxX, savedX.get() + e.translationX)));
+          translateY.set(Math.max(-maxY, Math.min(maxY, savedY.get() + e.translationY)));
         } else if (e.translationY > 0) {
-          dismissY.value = e.translationY;
-          backdropOpacity.value = Math.max(0.25, 1 - e.translationY / 380);
+          dismissY.set(e.translationY);
+          backdropOpacity.set(Math.max(0.25, 1 - e.translationY / 380));
         }
       })
       .onEnd((e) => {
-        if (savedScale.value > 1.05) {
-          savedX.value = translateX.value;
-          savedY.value = translateY.value;
-        } else {
-          if (dismissY.value > 120 || e.velocityY > 900) {
-            backdropOpacity.value = withTiming(0, { duration: 150 });
-            dismissY.value = withTiming(SCREEN_H, { duration: 160 }, (done) => {
+        if (savedScale.get() > 1.05) {
+          savedX.set(translateX.get());
+          savedY.set(translateY.get());
+        } else if (dismissY.get() > 120 || e.velocityY > 900) {
+          backdropOpacity.set(withTiming(0, { duration: 150 }));
+          dismissY.set(
+            withTiming(screenH, { duration: 160 }, (done) => {
               if (done) {
                 runOnJS(onDismiss)();
               }
-            });
-          } else {
-            dismissY.value = withSpring(0);
-            backdropOpacity.value = withTiming(1, { duration: 150 });
-          }
+            }),
+          );
+        } else {
+          dismissY.set(withSpring(0));
+          backdropOpacity.set(withTiming(1, { duration: 150 }));
         }
       });
 
     const doubleTap = Gesture.Tap()
       .numberOfTaps(2)
       .onEnd((e) => {
-        if (savedScale.value > 1.05) {
-          scale.value = withSpring(1);
-          savedScale.value = 1;
-          translateX.value = withSpring(0);
-          translateY.value = withSpring(0);
-          savedX.value = 0;
-          savedY.value = 0;
-          runOnJS(notifyZoom)(false);
+        if (savedScale.get() > 1.05) {
+          scale.set(withSpring(1));
+          savedScale.set(1);
+          translateX.set(withSpring(0));
+          translateY.set(withSpring(0));
+          savedX.set(0);
+          savedY.set(0);
+          runOnJS(onZoomChange)(false);
         } else {
           const target = 2.5;
-          const dx = (SCREEN_W / 2 - e.x) * (target - 1);
-          const dy = (SCREEN_H / 2 - e.y) * (target - 1);
-          const maxX = ((target - 1) * SCREEN_W) / 2;
-          const maxY = ((target - 1) * SCREEN_H) / 2;
-          scale.value = withSpring(target);
-          savedScale.value = target;
-          translateX.value = withSpring(Math.max(-maxX, Math.min(maxX, dx)));
-          translateY.value = withSpring(Math.max(-maxY, Math.min(maxY, dy)));
-          savedX.value = Math.max(-maxX, Math.min(maxX, dx));
-          savedY.value = Math.max(-maxY, Math.min(maxY, dy));
-          runOnJS(notifyZoom)(true);
+          const dx = (screenW / 2 - e.x) * (target - 1);
+          const dy = (screenH / 2 - e.y) * (target - 1);
+          const maxX = ((target - 1) * screenW) / 2;
+          const maxY = ((target - 1) * screenH) / 2;
+          const clampedX = Math.max(-maxX, Math.min(maxX, dx));
+          const clampedY = Math.max(-maxY, Math.min(maxY, dy));
+          scale.set(withSpring(target));
+          savedScale.set(target);
+          translateX.set(withSpring(clampedX));
+          translateY.set(withSpring(clampedY));
+          savedX.set(clampedX);
+          savedY.set(clampedY);
+          runOnJS(onZoomChange)(true);
         }
       });
 
@@ -180,91 +183,177 @@ const PhotoSlide: React.FC<PhotoSlideProps> = React.memo(
         runOnJS(onSingleTap)();
       });
 
-    const composed = Gesture.Simultaneous(pinch, pan, Gesture.Exclusive(doubleTap, singleTap));
+    return Gesture.Simultaneous(pinch, pan, Gesture.Exclusive(doubleTap, singleTap));
+  }, [
+    screenW,
+    screenH,
+    scale,
+    savedScale,
+    translateX,
+    translateY,
+    savedX,
+    savedY,
+    dismissY,
+    backdropOpacity,
+    onZoomChange,
+    onDismiss,
+    onSingleTap,
+  ]);
 
-    const animStyle = useAnimatedStyle(() => ({
-      transform: [
-        { translateX: translateX.value },
-        { translateY: translateY.value + dismissY.value },
-        { scale: scale.value },
-      ],
-    }));
+  const animStyle = useAnimatedStyle(() => ({
+    transform: [
+      { translateX: translateX.get() },
+      { translateY: translateY.get() + dismissY.get() },
+      { scale: scale.get() },
+    ],
+  }));
 
-    return (
-      <View style={styles.slide}>
-        <GestureDetector gesture={composed}>
-          <Animated.View style={[styles.slideInner, animStyle]}>
-            <Image
-              source={{
-                uri: isActive ? originalUrl : previewUrl,
-                headers: authHeaders,
-                cacheKey: isActive ? `${item.sha256}-orig` : `${item.sha256}-lg`,
-              }}
-              placeholder={{
-                uri: previewUrl,
-                headers: authHeaders,
-                cacheKey: `${item.sha256}-lg`,
-              }}
-              placeholderContentFit="contain"
-              style={styles.fullImage}
-              contentFit="contain"
-              cachePolicy="memory-disk"
-              transition={150}
-            />
-          </Animated.View>
-        </GestureDetector>
-      </View>
-    );
-  },
-);
+  const slideDims = useMemo(() => ({ width: screenW, height: screenH }), [screenW, screenH]);
+
+  const imageSource = useMemo(
+    () => ({
+      uri: isActive ? originalUrl : previewUrl,
+      headers: authHeaders,
+      cacheKey: isActive ? `${sha256}-orig` : `${sha256}-lg`,
+    }),
+    [isActive, originalUrl, previewUrl, authHeaders, sha256],
+  );
+
+  const placeholderSource = useMemo(
+    () => ({
+      uri: previewUrl,
+      headers: authHeaders,
+      cacheKey: `${sha256}-lg`,
+    }),
+    [previewUrl, authHeaders, sha256],
+  );
+
+  return (
+    <View style={[styles.slide, slideDims]}>
+      <GestureDetector gesture={composed}>
+        <Animated.View style={[styles.slideInner, slideDims, animStyle]}>
+          <Image
+            source={imageSource}
+            placeholder={placeholderSource}
+            placeholderContentFit="contain"
+            style={slideDims}
+            contentFit="contain"
+            cachePolicy="memory-disk"
+            transition={150}
+          />
+        </Animated.View>
+      </GestureDetector>
+    </View>
+  );
+});
 
 interface VideoSlideProps {
-  item: MediaItem;
+  sha256: string;
   isActive: boolean;
+  screenW: number;
+  screenH: number;
   videoUrl: string;
   posterUrl: string;
   authHeaders: Record<string, string>;
   onSingleTap: () => void;
+  onDismiss: () => void;
+  backdropOpacity: SharedValue<number>;
 }
 
-const VideoSlide: React.FC<VideoSlideProps> = ({
-  item,
+const VideoSlide = React.memo<VideoSlideProps>(function VideoSlide({
+  sha256,
   isActive,
+  screenW,
+  screenH,
   videoUrl,
   posterUrl,
   authHeaders,
   onSingleTap,
-}) => {
-  const player = useVideoPlayer(
-    isActive ? { uri: videoUrl, headers: authHeaders } : null,
-    (p) => {
-      p.loop = false;
-      if (isActive) {
-        p.play();
-      }
-    },
+  onDismiss,
+  backdropOpacity,
+}) {
+  const dismissY = useSharedValue(0);
+
+  const playerSource = useMemo(
+    () => (isActive ? { uri: videoUrl, headers: authHeaders } : null),
+    [isActive, videoUrl, authHeaders],
   );
+
+  const player = useVideoPlayer(playerSource, (p) => {
+    p.loop = false;
+    if (isActive) {
+      p.play();
+    }
+  });
 
   useEffect(() => {
     if (!isActive) {
-      try {
-        player.pause();
-      } catch {
-        // Ignore if released
-      }
+      dismissY.set(0);
     }
-  }, [isActive, player]);
+    try {
+      if (isActive) {
+        player.play();
+      } else {
+        player.pause();
+      }
+    } catch {
+      // Ignore if released
+    }
+  }, [isActive, player, dismissY]);
+
+  const dismissPan = useMemo(
+    () =>
+      Gesture.Pan()
+        .activeOffsetY([20, 9999])
+        .failOffsetX([-20, 20])
+        .onUpdate((e) => {
+          if (e.translationY > 0) {
+            dismissY.set(e.translationY);
+            backdropOpacity.set(Math.max(0.25, 1 - e.translationY / 380));
+          }
+        })
+        .onEnd((e) => {
+          if (dismissY.get() > 120 || e.velocityY > 900) {
+            backdropOpacity.set(withTiming(0, { duration: 150 }));
+            dismissY.set(
+              withTiming(screenH, { duration: 160 }, (done) => {
+                if (done) {
+                  runOnJS(onDismiss)();
+                }
+              }),
+            );
+          } else {
+            dismissY.set(withSpring(0));
+            backdropOpacity.set(withTiming(1, { duration: 150 }));
+          }
+        }),
+    [dismissY, backdropOpacity, screenH, onDismiss],
+  );
+
+  const animStyle = useAnimatedStyle(() => ({
+    transform: [{ translateY: dismissY.get() }],
+  }));
+
+  const slideDims = useMemo(() => ({ width: screenW, height: screenH }), [screenW, screenH]);
+  const videoDims = useMemo(
+    () => ({ width: screenW, height: screenH * 0.78 }),
+    [screenW, screenH],
+  );
+  const posterSource = useMemo(
+    () => ({
+      uri: posterUrl,
+      headers: authHeaders,
+      cacheKey: `${sha256}-lg`,
+    }),
+    [posterUrl, authHeaders, sha256],
+  );
 
   if (!isActive) {
     return (
-      <Pressable onPress={onSingleTap} style={styles.slide}>
+      <Pressable onPress={onSingleTap} style={[styles.slide, slideDims]}>
         <Image
-          source={{
-            uri: posterUrl,
-            headers: authHeaders,
-            cacheKey: `${item.sha256}-lg`,
-          }}
-          style={styles.fullImage}
+          source={posterSource}
+          style={slideDims}
           contentFit="contain"
           cachePolicy="memory-disk"
         />
@@ -276,17 +365,19 @@ const VideoSlide: React.FC<VideoSlideProps> = ({
   }
 
   return (
-    <View style={styles.slide}>
-      <VideoView
-        player={player}
-        style={styles.videoView}
-        contentFit="contain"
-        nativeControls
-        fullscreenOptions={{ enable: true }}
-      />
-    </View>
+    <GestureDetector gesture={dismissPan}>
+      <Animated.View style={[styles.slide, slideDims, animStyle]}>
+        <VideoView
+          player={player}
+          style={videoDims}
+          contentFit="contain"
+          nativeControls
+          fullscreenOptions={{ enable: true }}
+        />
+      </Animated.View>
+    </GestureDetector>
   );
-};
+});
 
 export const MediaViewerModal: React.FC<MediaViewerModalProps> = ({
   visible,
@@ -294,16 +385,32 @@ export const MediaViewerModal: React.FC<MediaViewerModalProps> = ({
   initialIndex,
   onClose,
 }) => {
-  const {
-    client,
-    colors,
-    toggleFavorite,
-    batchTrash,
-    deleteMediaPermanently,
-    updateCaption,
-  } = useApp();
+  const { colors } = useTheme();
+  const { client } = useAppAuth();
+  const { toggleFavorite, batchTrash, deleteMediaPermanently, updateCaption } = useAppActions();
   const insets = useSafeAreaInsets();
+  const { width: screenW, height: screenH } = useWindowDimensions();
   const listRef = useRef<FlatList<MediaItem>>(null);
+  const lastTempFileRef = useRef<File | null>(null);
+
+  const cleanupLastTempFile = useCallback(() => {
+    const prev = lastTempFileRef.current;
+    lastTempFileRef.current = null;
+    if (prev) {
+      try {
+        if (prev.exists) prev.delete();
+      } catch {
+        // Ignore cleanup failure
+      }
+    }
+  }, []);
+
+  useEffect(() => {
+    if (!visible) {
+      cleanupLastTempFile();
+    }
+    return cleanupLastTempFile;
+  }, [visible, cleanupLastTempFile]);
 
   const [currentIndex, setCurrentIndex] = useState(initialIndex);
   const [chromeVisible, setChromeVisible] = useState(true);
@@ -315,7 +422,7 @@ export const MediaViewerModal: React.FC<MediaViewerModalProps> = ({
 
   const backdropOpacity = useSharedValue(1);
   const backdropStyle = useAnimatedStyle(() => ({
-    opacity: backdropOpacity.value,
+    opacity: backdropOpacity.get(),
   }));
 
   useEffect(() => {
@@ -325,9 +432,15 @@ export const MediaViewerModal: React.FC<MediaViewerModalProps> = ({
       setIsZoomed(false);
       setInfoOpen(false);
       setChromeVisible(true);
-      backdropOpacity.value = 1;
+      backdropOpacity.set(1);
     }
   }, [visible, initialIndex, items.length, backdropOpacity]);
+
+  useEffect(() => {
+    if (visible && items.length > 0 && currentIndex >= items.length) {
+      setCurrentIndex(items.length - 1);
+    }
+  }, [visible, items.length, currentIndex]);
 
   const currentItem = items[currentIndex] ?? null;
 
@@ -339,20 +452,27 @@ export const MediaViewerModal: React.FC<MediaViewerModalProps> = ({
 
   const authHeaders = useMemo(() => client.getAuthHeaders(), [client]);
 
+  const toggleChrome = useCallback(() => {
+    setChromeVisible((v) => !v);
+  }, []);
+
   const handleDownloadToTemp = useCallback(
     async (item: MediaItem) => {
+      cleanupLastTempFile();
       const url = client.getFileUrl(item.id);
       const safeName = item.filename.replace(/[^a-zA-Z0-9._-]/g, '_');
       const target = new File(Paths.cache, `share_${item.id}_${safeName}`);
-      return File.downloadFileAsync(url, target, {
+      const downloaded = await File.downloadFileAsync(url, target, {
         headers: authHeaders,
         idempotent: true,
       });
+      lastTempFileRef.current = target;
+      return downloaded;
     },
-    [client, authHeaders],
+    [client, authHeaders, cleanupLastTempFile],
   );
 
-  const handleShare = async () => {
+  const handleShare = useCallback(async () => {
     if (!currentItem || busyAction) return;
     setBusyAction('Sharing...');
     try {
@@ -368,9 +488,9 @@ export const MediaViewerModal: React.FC<MediaViewerModalProps> = ({
     } finally {
       setBusyAction(null);
     }
-  };
+  }, [currentItem, busyAction, handleDownloadToTemp]);
 
-  const handleSaveToDevice = async () => {
+  const handleSaveToDevice = useCallback(async () => {
     if (!currentItem || busyAction) return;
     setBusyAction('Saving...');
     try {
@@ -380,25 +500,29 @@ export const MediaViewerModal: React.FC<MediaViewerModalProps> = ({
         return;
       }
       const downloaded = await handleDownloadToTemp(currentItem);
-      await MediaLibrary.Asset.create(downloaded.uri);
-      Alert.alert('Saved', `${currentItem.filename} saved to your device library.`);
+      try {
+        await MediaLibrary.Asset.create(downloaded.uri);
+        Alert.alert('Saved', `${currentItem.filename} saved to your device library.`);
+      } finally {
+        cleanupLastTempFile();
+      }
     } catch (err) {
       Alert.alert('Save failed', err instanceof Error ? err.message : 'Unable to save file');
     } finally {
       setBusyAction(null);
     }
-  };
+  }, [currentItem, busyAction, handleDownloadToTemp, cleanupLastTempFile]);
 
-  const handleTrashOrRestore = async () => {
+  const handleTrashOrRestore = useCallback(async () => {
     if (!currentItem) return;
     const nextTrashed = !currentItem.is_trashed;
     await batchTrash([currentItem.id], nextTrashed);
     if (items.length <= 1) {
       onClose();
     }
-  };
+  }, [currentItem, batchTrash, items.length, onClose]);
 
-  const handleDeleteForever = () => {
+  const handleDeleteForever = useCallback(() => {
     if (!currentItem) return;
     Alert.alert(
       'Delete permanently?',
@@ -417,9 +541,9 @@ export const MediaViewerModal: React.FC<MediaViewerModalProps> = ({
         },
       ],
     );
-  };
+  }, [currentItem, deleteMediaPermanently, items.length, onClose]);
 
-  const handleSaveCaption = async () => {
+  const handleSaveCaption = useCallback(async () => {
     if (!currentItem) return;
     setBusyAction('Saving caption...');
     try {
@@ -427,7 +551,73 @@ export const MediaViewerModal: React.FC<MediaViewerModalProps> = ({
     } finally {
       setBusyAction(null);
     }
-  };
+  }, [currentItem, updateCaption, captionDraft]);
+
+  const getItemLayout = useCallback(
+    (_: ArrayLike<MediaItem> | null | undefined, index: number) => ({
+      length: screenW,
+      offset: screenW * index,
+      index,
+    }),
+    [screenW],
+  );
+
+  const handleMomentumScrollEnd = useCallback(
+    (e: NativeSyntheticEvent<NativeScrollEvent>) => {
+      const idx = Math.round(e.nativeEvent.contentOffset.x / Math.max(1, screenW));
+      if (idx >= 0 && idx < items.length) {
+        setCurrentIndex(idx);
+        setIsZoomed(false);
+      }
+    },
+    [screenW, items.length],
+  );
+
+  const renderSlide = useCallback(
+    ({ item, index }: { item: MediaItem; index: number }) => {
+      const active = index === currentIndex;
+      if (item.kind === 'video') {
+        return (
+          <VideoSlide
+            sha256={item.sha256}
+            isActive={active}
+            screenW={screenW}
+            screenH={screenH}
+            videoUrl={client.getFileUrl(item.id)}
+            posterUrl={client.getThumbUrl(item.id, 'lg')}
+            authHeaders={authHeaders}
+            onSingleTap={toggleChrome}
+            onDismiss={onClose}
+            backdropOpacity={backdropOpacity}
+          />
+        );
+      }
+      return (
+        <PhotoSlide
+          sha256={item.sha256}
+          isActive={active}
+          screenW={screenW}
+          screenH={screenH}
+          previewUrl={client.getThumbUrl(item.id, 'lg')}
+          originalUrl={client.getFileUrl(item.id)}
+          authHeaders={authHeaders}
+          onSingleTap={toggleChrome}
+          onZoomChange={setIsZoomed}
+          onDismiss={onClose}
+          backdropOpacity={backdropOpacity}
+        />
+      );
+    },
+    [currentIndex, screenW, screenH, client, authHeaders, toggleChrome, onClose, backdropOpacity],
+  );
+
+  const openInfo = useCallback(() => setInfoOpen(true), []);
+  const closeInfo = useCallback(() => setInfoOpen(false), []);
+  const openAlbumPicker = useCallback(() => setAlbumPickerOpen(true), []);
+  const closeAlbumPicker = useCallback(() => setAlbumPickerOpen(false), []);
+  const handleToggleFav = useCallback(() => {
+    if (currentItem) toggleFavorite(currentItem);
+  }, [currentItem, toggleFavorite]);
 
   if (!visible || items.length === 0) {
     return null;
@@ -444,52 +634,15 @@ export const MediaViewerModal: React.FC<MediaViewerModalProps> = ({
             pagingEnabled
             scrollEnabled={!isZoomed}
             showsHorizontalScrollIndicator={false}
-            keyExtractor={(item) => item.id}
+            keyExtractor={viewerKeyExtractor}
             initialScrollIndex={Math.max(0, Math.min(items.length - 1, initialIndex))}
-            getItemLayout={(_, index) => ({
-              length: SCREEN_W,
-              offset: SCREEN_W * index,
-              index,
-            })}
+            getItemLayout={getItemLayout}
             windowSize={3}
             initialNumToRender={1}
             maxToRenderPerBatch={2}
             removeClippedSubviews
-            onMomentumScrollEnd={(e) => {
-              const idx = Math.round(e.nativeEvent.contentOffset.x / SCREEN_W);
-              if (idx >= 0 && idx < items.length) {
-                setCurrentIndex(idx);
-                setIsZoomed(false);
-              }
-            }}
-            renderItem={({ item, index }) => {
-              const active = index === currentIndex;
-              if (item.kind === 'video') {
-                return (
-                  <VideoSlide
-                    item={item}
-                    isActive={active}
-                    videoUrl={client.getFileUrl(item.id)}
-                    posterUrl={client.getThumbUrl(item.id, 'lg')}
-                    authHeaders={authHeaders}
-                    onSingleTap={() => setChromeVisible((v) => !v)}
-                  />
-                );
-              }
-              return (
-                <PhotoSlide
-                  item={item}
-                  isActive={active}
-                  previewUrl={client.getThumbUrl(item.id, 'lg')}
-                  originalUrl={client.getFileUrl(item.id)}
-                  authHeaders={authHeaders}
-                  onSingleTap={() => setChromeVisible((v) => !v)}
-                  onZoomChange={setIsZoomed}
-                  onDismiss={onClose}
-                  backdropOpacity={backdropOpacity}
-                />
-              );
-            }}
+            onMomentumScrollEnd={handleMomentumScrollEnd}
+            renderItem={renderSlide}
           />
 
           {/* Top Bar */}
@@ -509,14 +662,14 @@ export const MediaViewerModal: React.FC<MediaViewerModalProps> = ({
               </View>
 
               <View style={styles.topRight}>
-                <Pressable onPress={() => toggleFavorite(currentItem)} style={styles.iconBtn} hitSlop={10}>
+                <Pressable onPress={handleToggleFav} style={styles.iconBtn} hitSlop={10}>
                   <MaterialIcons
                     name={currentItem.is_favorite ? 'star' : 'star-border'}
                     size={24}
                     color={currentItem.is_favorite ? '#fbbc04' : '#ffffff'}
                   />
                 </Pressable>
-                <Pressable onPress={() => setInfoOpen(true)} style={styles.iconBtn} hitSlop={10}>
+                <Pressable onPress={openInfo} style={styles.iconBtn} hitSlop={10}>
                   <MaterialIcons name="info-outline" size={24} color="#ffffff" />
                 </Pressable>
               </View>
@@ -532,7 +685,7 @@ export const MediaViewerModal: React.FC<MediaViewerModalProps> = ({
               </Pressable>
 
               {!currentItem.is_trashed ? (
-                <Pressable onPress={() => setAlbumPickerOpen(true)} style={styles.bottomAction}>
+                <Pressable onPress={openAlbumPicker} style={styles.bottomAction}>
                   <MaterialIcons name="add-photo-alternate" size={22} color="#ffffff" />
                   <Text style={styles.bottomLabel}>Album</Text>
                 </Pressable>
@@ -571,105 +724,120 @@ export const MediaViewerModal: React.FC<MediaViewerModalProps> = ({
           ) : null}
         </Animated.View>
 
-        {/* EXIF & Metadata Info Sheet */}
-        <Modal visible={infoOpen} transparent animationType="slide" onRequestClose={() => setInfoOpen(false)}>
-          <Pressable
-            style={[styles.infoBackdrop, { backgroundColor: colors.scrim }]}
-            onPress={() => setInfoOpen(false)}
-          >
+        {/* EXIF & Metadata Info Sheet (in-modal overlay avoids iOS nested Modal conflicts) */}
+        {infoOpen ? (
+          <View style={styles.infoOverlay}>
             <Pressable
-              style={[styles.infoSheet, { backgroundColor: colors.surface }]}
-              onPress={(e) => e.stopPropagation()}
+              style={[styles.infoBackdrop, { backgroundColor: colors.scrim }]}
+              onPress={closeInfo}
             >
-              <View style={styles.infoHandle} />
-              <View style={styles.infoHeader}>
-                <Text style={[styles.infoTitle, { color: colors.onSurface }]}>Details</Text>
-                <Pressable onPress={() => setInfoOpen(false)}>
-                  <MaterialIcons name="close" size={22} color={colors.onSurfaceVariant} />
-                </Pressable>
-              </View>
+              <Pressable
+                style={[
+                  styles.infoSheet,
+                  {
+                    backgroundColor: colors.surface,
+                    paddingBottom: Math.max(insets.bottom, 20),
+                  },
+                ]}
+                onPress={(e) => e.stopPropagation()}
+              >
+                <View style={styles.infoHandle} />
+                <View style={styles.infoHeader}>
+                  <Text style={[styles.infoTitle, { color: colors.onSurface }]}>Details</Text>
+                  <Pressable onPress={closeInfo} hitSlop={8}>
+                    <MaterialIcons name="close" size={22} color={colors.onSurfaceVariant} />
+                  </Pressable>
+                </View>
 
-              {currentItem ? (
-                <ScrollView showsVerticalScrollIndicator={false} style={{ maxHeight: SCREEN_H * 0.68 }}>
-                  <View style={styles.captionBox}>
-                    <TextInput
-                      value={captionDraft}
-                      onChangeText={setCaptionDraft}
-                      placeholder="Add a description"
-                      placeholderTextColor={colors.onSurfaceVariant}
-                      style={[
-                        styles.captionInput,
-                        { color: colors.onSurface, borderColor: colors.outlineVariant },
-                      ]}
-                      multiline
+                {currentItem ? (
+                  <ScrollView
+                    showsVerticalScrollIndicator={false}
+                    keyboardShouldPersistTaps="handled"
+                    style={{ maxHeight: screenH * 0.68 }}
+                  >
+                    <View style={styles.captionBox}>
+                      <TextInput
+                        value={captionDraft}
+                        onChangeText={setCaptionDraft}
+                        placeholder="Add a description"
+                        placeholderTextColor={colors.onSurfaceVariant}
+                        style={[
+                          styles.captionInput,
+                          { color: colors.onSurface, borderColor: colors.outlineVariant },
+                        ]}
+                        multiline
+                      />
+                      {captionDraft.trim() !== (currentItem.caption ?? '') ? (
+                        <Pressable
+                          onPress={handleSaveCaption}
+                          style={[styles.saveCaptionBtn, { backgroundColor: colors.primary }]}
+                        >
+                          <Text style={{ color: colors.onPrimary, fontWeight: '600', fontSize: 13 }}>
+                            Save
+                          </Text>
+                        </Pressable>
+                      ) : null}
+                    </View>
+
+                    <InfoRow
+                      icon="event"
+                      label="Taken"
+                      value={formatFullDateTime(currentItem.taken_at)}
+                      colors={colors}
                     />
-                    {captionDraft.trim() !== (currentItem.caption ?? '') ? (
-                      <Pressable
-                        onPress={handleSaveCaption}
-                        style={[styles.saveCaptionBtn, { backgroundColor: colors.primary }]}
-                      >
-                        <Text style={{ color: colors.onPrimary, fontWeight: '600', fontSize: 13 }}>
-                          Save
-                        </Text>
-                      </Pressable>
+                    <InfoRow
+                      icon="insert-drive-file"
+                      label={currentItem.filename}
+                      value={`${currentItem.width ?? '?'} × ${currentItem.height ?? '?'}  •  ${formatBytes(currentItem.size_bytes)}  •  ${currentItem.mime_type}`}
+                      colors={colors}
+                    />
+                    {currentItem.camera_make || currentItem.camera_model ? (
+                      <InfoRow
+                        icon="photo-camera"
+                        label={[currentItem.camera_make, currentItem.camera_model]
+                          .filter(Boolean)
+                          .join(' ')}
+                        value={
+                          [
+                            currentItem.lens,
+                            currentItem.aperture,
+                            currentItem.shutter_speed,
+                            currentItem.focal_length,
+                            currentItem.iso ? `ISO ${currentItem.iso}` : null,
+                          ]
+                            .filter(Boolean)
+                            .join('  •  ') || 'Camera EXIF'
+                        }
+                        colors={colors}
+                      />
                     ) : null}
-                  </View>
-
-                  <InfoRow
-                    icon="event"
-                    label="Taken"
-                    value={formatFullDateTime(currentItem.taken_at)}
-                    colors={colors}
-                  />
-                  <InfoRow
-                    icon="insert-drive-file"
-                    label={currentItem.filename}
-                    value={`${currentItem.width ?? '?'} × ${currentItem.height ?? '?'}  •  ${formatBytes(currentItem.size_bytes)}  •  ${currentItem.mime_type}`}
-                    colors={colors}
-                  />
-                  {currentItem.camera_make || currentItem.camera_model ? (
+                    {currentItem.gps_lat !== null && currentItem.gps_lon !== null ? (
+                      <InfoRow
+                        icon="location-on"
+                        label="GPS Coordinates"
+                        value={`${currentItem.gps_lat.toFixed(5)}, ${currentItem.gps_lon.toFixed(5)}`}
+                        colors={colors}
+                      />
+                    ) : null}
                     <InfoRow
-                      icon="photo-camera"
-                      label={[currentItem.camera_make, currentItem.camera_model]
-                        .filter(Boolean)
-                        .join(' ')}
-                      value={[
-                        currentItem.lens,
-                        currentItem.aperture,
-                        currentItem.shutter_speed,
-                        currentItem.focal_length,
-                        currentItem.iso ? `ISO ${currentItem.iso}` : null,
-                      ]
-                        .filter(Boolean)
-                        .join('  •  ') || 'Camera EXIF'}
+                      icon="fingerprint"
+                      label="SHA-256"
+                      value={currentItem.sha256}
                       colors={colors}
                     />
-                  ) : null}
-                  {currentItem.gps_lat !== null && currentItem.gps_lon !== null ? (
-                    <InfoRow
-                      icon="location-on"
-                      label="GPS Coordinates"
-                      value={`${currentItem.gps_lat.toFixed(5)}, ${currentItem.gps_lon.toFixed(5)}`}
-                      colors={colors}
-                    />
-                  ) : null}
-                  <InfoRow
-                    icon="fingerprint"
-                    label="SHA-256"
-                    value={currentItem.sha256}
-                    colors={colors}
-                  />
-                </ScrollView>
-              ) : null}
+                  </ScrollView>
+                ) : null}
+              </Pressable>
             </Pressable>
-          </Pressable>
-        </Modal>
+          </View>
+        ) : null}
 
         {currentItem ? (
           <AlbumPickerModal
             visible={albumPickerOpen}
             mediaIds={[currentItem.id]}
-            onClose={() => setAlbumPickerOpen(false)}
+            inline
+            onClose={closeAlbumPicker}
           />
         ) : null}
       </GestureHandlerRootView>
@@ -681,18 +849,20 @@ const InfoRow: React.FC<{
   icon: keyof typeof MaterialIcons.glyphMap;
   label: string;
   value: string;
-  colors: ReturnType<typeof useApp>['colors'];
-}> = ({ icon, label, value, colors }) => (
-  <View style={styles.infoRow}>
-    <MaterialIcons name={icon} size={20} color={colors.onSurfaceVariant} style={{ marginTop: 2 }} />
-    <View style={{ flex: 1 }}>
-      <Text style={[styles.infoLabel, { color: colors.onSurface }]}>{label}</Text>
-      <Text style={[styles.infoValue, { color: colors.onSurfaceVariant }]} selectable>
-        {value}
-      </Text>
+  colors: LuminaColors;
+}> = React.memo(function InfoRow({ icon, label, value, colors }) {
+  return (
+    <View style={styles.infoRow}>
+      <MaterialIcons name={icon} size={20} color={colors.onSurfaceVariant} style={{ marginTop: 2 }} />
+      <View style={{ flex: 1 }}>
+        <Text style={[styles.infoLabel, { color: colors.onSurface }]}>{label}</Text>
+        <Text style={[styles.infoValue, { color: colors.onSurfaceVariant }]} selectable>
+          {value}
+        </Text>
+      </View>
     </View>
-  </View>
-);
+  );
+});
 
 const styles = StyleSheet.create({
   modalRoot: {
@@ -703,24 +873,12 @@ const styles = StyleSheet.create({
     backgroundColor: '#000000',
   },
   slide: {
-    width: SCREEN_W,
-    height: SCREEN_H,
     justifyContent: 'center',
     alignItems: 'center',
   },
   slideInner: {
-    width: SCREEN_W,
-    height: SCREEN_H,
     justifyContent: 'center',
     alignItems: 'center',
-  },
-  fullImage: {
-    width: SCREEN_W,
-    height: SCREEN_H,
-  },
-  videoView: {
-    width: SCREEN_W,
-    height: SCREEN_H * 0.78,
   },
   videoPlayOverlay: {
     position: 'absolute',
@@ -796,11 +954,20 @@ const styles = StyleSheet.create({
     paddingHorizontal: 16,
     paddingVertical: 10,
     borderRadius: 20,
+    borderCurve: 'continuous',
   },
   busyText: {
     color: '#ffffff',
     fontSize: 13,
     fontWeight: '500',
+  },
+  infoOverlay: {
+    position: 'absolute',
+    top: 0,
+    right: 0,
+    bottom: 0,
+    left: 0,
+    zIndex: 30,
   },
   infoBackdrop: {
     flex: 1,
@@ -809,9 +976,9 @@ const styles = StyleSheet.create({
   infoSheet: {
     borderTopLeftRadius: 24,
     borderTopRightRadius: 24,
+    borderCurve: 'continuous',
     paddingHorizontal: 20,
     paddingTop: 10,
-    paddingBottom: 32,
   },
   infoHandle: {
     width: 36,
@@ -838,6 +1005,7 @@ const styles = StyleSheet.create({
   captionInput: {
     borderWidth: 1,
     borderRadius: 12,
+    borderCurve: 'continuous',
     paddingHorizontal: 12,
     paddingVertical: 10,
     fontSize: 14,
@@ -848,6 +1016,7 @@ const styles = StyleSheet.create({
     paddingHorizontal: 16,
     paddingVertical: 7,
     borderRadius: 16,
+    borderCurve: 'continuous',
   },
   infoRow: {
     flexDirection: 'row',

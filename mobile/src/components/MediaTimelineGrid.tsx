@@ -4,16 +4,19 @@ import * as Haptics from 'expo-haptics';
 import React, { useCallback, useMemo, useRef, useState } from 'react';
 import {
   Alert,
-  Dimensions,
+  type NativeScrollEvent,
+  type NativeSyntheticEvent,
   Pressable,
   RefreshControl,
   StyleSheet,
   Text,
+  useWindowDimensions,
   View,
 } from 'react-native';
 import { Gesture, GestureDetector } from 'react-native-gesture-handler';
-import { runOnJS } from 'react-native-reanimated';
-import { useApp } from '../context/AppContext';
+import { runOnJS, useSharedValue } from 'react-native-reanimated';
+import { useAppActions, useAppAuth, useLibrary, useTheme } from '../context/AppContext';
+import type { LuminaColors } from '../theme/tokens';
 import type { GridDensity, MediaItem, ThumbSize } from '../types/media';
 import { buildTimelineLayout, type TimelineRow } from '../utils/timeline';
 import { AlbumPickerModal } from './AlbumPickerModal';
@@ -37,6 +40,44 @@ interface MediaTimelineGridProps {
 const GAP = 2;
 const DENSITIES: GridDensity[] = [2, 3, 4, 5];
 
+const rowKeyExtractor = (row: TimelineRow) => row.id;
+const rowGetItemType = (row: TimelineRow) => row.type;
+
+interface TimelineDayHeaderProps {
+  title: string;
+  itemIds: string[];
+  selectionMode: boolean;
+  groupAllSelected: boolean;
+  colors: LuminaColors;
+  onToggleGroup: (itemIds: string[]) => void;
+}
+
+const TimelineDayHeader = React.memo<TimelineDayHeaderProps>(function TimelineDayHeader({
+  title,
+  itemIds,
+  selectionMode,
+  groupAllSelected,
+  colors,
+  onToggleGroup,
+}) {
+  const handleToggle = useCallback(() => onToggleGroup(itemIds), [onToggleGroup, itemIds]);
+
+  return (
+    <View style={[styles.dayHeader, { backgroundColor: colors.background }]}>
+      <Text style={[styles.dayTitle, { color: colors.onSurface }]}>{title}</Text>
+      {selectionMode ? (
+        <Pressable onPress={handleToggle} style={styles.selectDayBtn} hitSlop={8}>
+          <MaterialIcons
+            name={groupAllSelected ? 'check-circle' : 'radio-button-unchecked'}
+            size={20}
+            color={groupAllSelected ? colors.primary : colors.onSurfaceVariant}
+          />
+        </Pressable>
+      ) : null}
+    </View>
+  );
+});
+
 export const MediaTimelineGrid: React.FC<MediaTimelineGridProps> = ({
   items,
   emptyIcon = 'photo-library',
@@ -49,37 +90,35 @@ export const MediaTimelineGrid: React.FC<MediaTimelineGridProps> = ({
   albumId,
   onRemovedFromAlbum,
 }) => {
-  const {
-    client,
-    colors,
-    gridColumns,
-    setGridColumns,
-    batchFavorite,
-    batchTrash,
-    removeItemFromAlbum,
-    emptyTrash,
-  } = useApp();
+  const { colors } = useTheme();
+  const { client } = useAppAuth();
+  const { gridColumns, setGridColumns } = useLibrary();
+  const { batchFavorite, batchTrash, removeItemFromAlbum, emptyTrash } = useAppActions();
 
+  const { width: screenWidth } = useWindowDimensions();
   const listRef = useRef<FlashListRef<TimelineRow>>(null);
   const [selectedIds, setSelectedIds] = useState<Set<string>>(new Set());
   const [viewerIndex, setViewerIndex] = useState<number | null>(null);
   const [albumPickerOpen, setAlbumPickerOpen] = useState(false);
-  const [scrollFraction, setScrollFraction] = useState(0);
-  const [scrubbing, setScrubbing] = useState(false);
-  const pinchHandledRef = useRef(false);
+
+  const scrollFractionSV = useSharedValue(0);
+  const scrubbingRef = useRef(false);
+  const pinchHandledSV = useSharedValue(false);
 
   const selectionMode = selectedIds.size > 0;
-  const screenWidth = Dimensions.get('window').width;
+  const selectionModeRef = useRef(selectionMode);
+  selectionModeRef.current = selectionMode;
+
   const tileSize = Math.floor((screenWidth - GAP * (gridColumns - 1)) / gridColumns);
   const thumbSize: ThumbSize = gridColumns >= 4 ? 'sm' : 'md';
   const authHeaders = useMemo(() => client.getAuthHeaders(), [client]);
 
   const timeline = useMemo(() => buildTimelineLayout(items), [items]);
+  const indexByIdRef = useRef(timeline.indexById);
+  indexByIdRef.current = timeline.indexById;
 
   const stepDensity = useCallback(
     (direction: 'in' | 'out') => {
-      if (pinchHandledRef.current) return;
-      pinchHandledRef.current = true;
       const idx = DENSITIES.indexOf(gridColumns);
       const nextIdx =
         direction === 'in'
@@ -93,24 +132,23 @@ export const MediaTimelineGrid: React.FC<MediaTimelineGridProps> = ({
     [gridColumns, setGridColumns],
   );
 
-  const resetPinchGuard = useCallback(() => {
-    pinchHandledRef.current = false;
-  }, []);
-
   const pinchGesture = useMemo(
     () =>
       Gesture.Pinch()
         .onStart(() => {
-          runOnJS(resetPinchGuard)();
+          pinchHandledSV.set(false);
         })
         .onUpdate((e) => {
+          if (pinchHandledSV.get()) return;
           if (e.scale < 0.78) {
+            pinchHandledSV.set(true);
             runOnJS(stepDensity)('in');
           } else if (e.scale > 1.28) {
+            pinchHandledSV.set(true);
             runOnJS(stepDensity)('out');
           }
         }),
-    [stepDensity, resetPinchGuard],
+    [pinchHandledSV, stepDensity],
   );
 
   const toggleSelect = useCallback((id: string) => {
@@ -135,53 +173,50 @@ export const MediaTimelineGrid: React.FC<MediaTimelineGridProps> = ({
     });
   }, []);
 
-  const handleTilePress = useCallback(
-    (item: MediaItem) => {
-      if (selectionMode) {
-        toggleSelect(item.id);
+  const handleTilePressId = useCallback(
+    (id: string) => {
+      if (selectionModeRef.current) {
+        toggleSelect(id);
         return;
       }
-      const idx = timeline.indexById.get(item.id);
+      const idx = indexByIdRef.current.get(id);
       if (idx !== undefined) {
         setViewerIndex(idx);
       }
     },
-    [selectionMode, toggleSelect, timeline.indexById],
+    [toggleSelect],
   );
 
-  const handleTileLongPress = useCallback(
-    (item: MediaItem) => {
+  const handleTileLongPressId = useCallback(
+    (id: string) => {
       Haptics.impactAsync(Haptics.ImpactFeedbackStyle.Medium).catch(() => {});
-      toggleSelect(item.id);
+      toggleSelect(id);
     },
     [toggleSelect],
   );
 
   const clearSelection = useCallback(() => setSelectedIds(new Set()), []);
-
   const selectedList = useMemo(() => Array.from(selectedIds), [selectedIds]);
 
-  const handleBatchFavorite = async () => {
+  const handleBatchFavorite = useCallback(async () => {
     const anyUnfav = items.some((m) => selectedIds.has(m.id) && !m.is_favorite);
     await batchFavorite(selectedList, anyUnfav);
     clearSelection();
-  };
+  }, [items, selectedIds, selectedList, batchFavorite, clearSelection]);
 
-  const handleBatchTrash = async () => {
+  const handleBatchTrash = useCallback(async () => {
     await batchTrash(selectedList, !isTrashView);
     clearSelection();
-  };
+  }, [selectedList, isTrashView, batchTrash, clearSelection]);
 
-  const handleBatchRemoveFromAlbum = async () => {
+  const handleBatchRemoveFromAlbum = useCallback(async () => {
     if (!albumId) return;
-    for (const id of selectedList) {
-      await removeItemFromAlbum(albumId, id);
-    }
+    await Promise.all(selectedList.map((id) => removeItemFromAlbum(albumId, id)));
     onRemovedFromAlbum?.(selectedList);
     clearSelection();
-  };
+  }, [albumId, selectedList, removeItemFromAlbum, onRemovedFromAlbum, clearSelection]);
 
-  const handleEmptyTrash = () => {
+  const handleEmptyTrash = useCallback(() => {
     Alert.alert(
       'Empty Trash?',
       `Permanently delete all ${items.length} trashed item${items.length === 1 ? '' : 's'}? This cannot be undone.`,
@@ -197,7 +232,7 @@ export const MediaTimelineGrid: React.FC<MediaTimelineGridProps> = ({
         },
       ],
     );
-  };
+  }, [items.length, emptyTrash, clearSelection]);
 
   const handleScrubToRow = useCallback((rowIndex: number) => {
     listRef.current?.scrollToIndex({
@@ -206,28 +241,74 @@ export const MediaTimelineGrid: React.FC<MediaTimelineGridProps> = ({
     });
   }, []);
 
+  const handleScrubStateChange = useCallback((scrubbing: boolean) => {
+    scrubbingRef.current = scrubbing;
+  }, []);
+
+  const handleScroll = useCallback(
+    (e: NativeSyntheticEvent<NativeScrollEvent>) => {
+      if (scrubbingRef.current) return;
+      const { contentOffset, contentSize, layoutMeasurement } = e.nativeEvent;
+      const maxScroll = Math.max(1, contentSize.height - layoutMeasurement.height);
+      scrollFractionSV.set(Math.max(0, Math.min(1, contentOffset.y / maxScroll)));
+    },
+    [scrollFractionSV],
+  );
+
+  const overrideItemLayout = useCallback(
+    (layout: { span?: number }, row: TimelineRow) => {
+      layout.span = row.type === 'header' ? gridColumns : 1;
+    },
+    [gridColumns],
+  );
+
+  const extraData = useMemo(
+    () => ({ selectedIds, selectionMode, gridColumns, tileSize, colors }),
+    [selectedIds, selectionMode, gridColumns, tileSize, colors],
+  );
+
+  const listEmptyElement = useMemo(
+    () => (
+      <View style={styles.emptyBox}>
+        <MaterialIcons name={emptyIcon} size={52} color={colors.outline} />
+        <Text style={[styles.emptyTitle, { color: colors.onSurface }]}>{emptyTitle}</Text>
+        <Text style={[styles.emptySub, { color: colors.onSurfaceVariant }]}>{emptySubtitle}</Text>
+      </View>
+    ),
+    [emptyIcon, emptyTitle, emptySubtitle, colors.outline, colors.onSurface, colors.onSurfaceVariant],
+  );
+
+  const refreshControlElement = useMemo(
+    () =>
+      onRefresh ? (
+        <RefreshControl
+          refreshing={refreshing}
+          onRefresh={onRefresh}
+          tintColor={colors.primary}
+          colors={[colors.primary]}
+        />
+      ) : undefined,
+    [onRefresh, refreshing, colors.primary],
+  );
+
+  const handleCloseViewer = useCallback(() => setViewerIndex(null), []);
+  const handleCloseAlbumPicker = useCallback(() => setAlbumPickerOpen(false), []);
+  const handleOpenAlbumPicker = useCallback(() => setAlbumPickerOpen(true), []);
+
   const renderItem = useCallback(
     ({ item }: { item: TimelineRow }) => {
       if (item.type === 'header') {
         const groupAllSelected =
           selectionMode && item.itemIds.every((id) => selectedIds.has(id));
         return (
-          <View style={[styles.dayHeader, { backgroundColor: colors.background }]}>
-            <Text style={[styles.dayTitle, { color: colors.onSurface }]}>{item.title}</Text>
-            {selectionMode ? (
-              <Pressable
-                onPress={() => toggleSelectGroup(item.itemIds)}
-                style={styles.selectDayBtn}
-                hitSlop={8}
-              >
-                <MaterialIcons
-                  name={groupAllSelected ? 'check-circle' : 'radio-button-unchecked'}
-                  size={20}
-                  color={groupAllSelected ? colors.primary : colors.onSurfaceVariant}
-                />
-              </Pressable>
-            ) : null}
-          </View>
+          <TimelineDayHeader
+            title={item.title}
+            itemIds={item.itemIds}
+            selectionMode={selectionMode}
+            groupAllSelected={groupAllSelected}
+            colors={colors}
+            onToggleGroup={toggleSelectGroup}
+          />
         );
       }
 
@@ -235,7 +316,12 @@ export const MediaTimelineGrid: React.FC<MediaTimelineGridProps> = ({
       return (
         <View style={styles.tileWrap}>
           <MediaTile
-            item={media}
+            id={media.id}
+            sha256={media.sha256}
+            kind={media.kind}
+            durationSecs={media.duration_secs}
+            hasThumb={media.has_thumb}
+            isFavorite={media.is_favorite}
             sizePx={tileSize}
             thumbUrl={client.getThumbUrl(media.id, thumbSize)}
             authHeaders={authHeaders}
@@ -243,8 +329,8 @@ export const MediaTimelineGrid: React.FC<MediaTimelineGridProps> = ({
             selected={selectedIds.has(media.id)}
             selectionMode={selectionMode}
             colors={colors}
-            onPress={handleTilePress}
-            onLongPress={handleTileLongPress}
+            onPressId={handleTilePressId}
+            onLongPressId={handleTileLongPressId}
           />
         </View>
       );
@@ -257,8 +343,8 @@ export const MediaTimelineGrid: React.FC<MediaTimelineGridProps> = ({
       client,
       thumbSize,
       authHeaders,
-      handleTilePress,
-      handleTileLongPress,
+      handleTilePressId,
+      handleTileLongPressId,
       toggleSelectGroup,
     ],
   );
@@ -286,11 +372,7 @@ export const MediaTimelineGrid: React.FC<MediaTimelineGridProps> = ({
                 <Pressable onPress={handleBatchFavorite} style={styles.selBtn} hitSlop={8}>
                   <MaterialIcons name="star-outline" size={22} color={colors.onSurface} />
                 </Pressable>
-                <Pressable
-                  onPress={() => setAlbumPickerOpen(true)}
-                  style={styles.selBtn}
-                  hitSlop={8}
-                >
+                <Pressable onPress={handleOpenAlbumPicker} style={styles.selBtn} hitSlop={8}>
                   <MaterialIcons name="add-photo-alternate" size={22} color={colors.onSurface} />
                 </Pressable>
               </>
@@ -339,53 +421,26 @@ export const MediaTimelineGrid: React.FC<MediaTimelineGridProps> = ({
             data={timeline.rows}
             key={`cols-${gridColumns}`}
             numColumns={gridColumns}
-            keyExtractor={(row) => row.id}
-            getItemType={(row) => row.type}
-            overrideItemLayout={(layout, row) => {
-              if (row.type === 'header') {
-                layout.span = gridColumns;
-              } else {
-                layout.span = 1;
-              }
-            }}
+            keyExtractor={rowKeyExtractor}
+            getItemType={rowGetItemType}
+            overrideItemLayout={overrideItemLayout}
             drawDistance={800}
-            extraData={{ selectedIds, selectionMode, gridColumns, colors }}
+            extraData={extraData}
+            contentContainerStyle={styles.listContent}
             ListHeaderComponent={listHeader}
-            ListEmptyComponent={
-              <View style={styles.emptyBox}>
-                <MaterialIcons name={emptyIcon} size={52} color={colors.outline} />
-                <Text style={[styles.emptyTitle, { color: colors.onSurface }]}>{emptyTitle}</Text>
-                <Text style={[styles.emptySub, { color: colors.onSurfaceVariant }]}>
-                  {emptySubtitle}
-                </Text>
-              </View>
-            }
-            refreshControl={
-              onRefresh ? (
-                <RefreshControl
-                  refreshing={refreshing}
-                  onRefresh={onRefresh}
-                  tintColor={colors.primary}
-                  colors={[colors.primary]}
-                />
-              ) : undefined
-            }
-            onScroll={(e) => {
-              if (scrubbing) return;
-              const { contentOffset, contentSize, layoutMeasurement } = e.nativeEvent;
-              const maxScroll = Math.max(1, contentSize.height - layoutMeasurement.height);
-              setScrollFraction(Math.max(0, Math.min(1, contentOffset.y / maxScroll)));
-            }}
-            scrollEventThrottle={32}
+            ListEmptyComponent={listEmptyElement}
+            refreshControl={refreshControlElement}
+            onScroll={handleScroll}
+            scrollEventThrottle={16}
             renderItem={renderItem}
           />
 
           <TimelineScrubber
             anchors={timeline.anchors}
             totalRows={timeline.rows.length}
-            scrollFraction={scrollFraction}
+            scrollFraction={scrollFractionSV}
             onScrubToRow={handleScrubToRow}
-            onScrubStateChange={setScrubbing}
+            onScrubStateChange={handleScrubStateChange}
           />
         </View>
       </GestureDetector>
@@ -394,14 +449,14 @@ export const MediaTimelineGrid: React.FC<MediaTimelineGridProps> = ({
         visible={viewerIndex !== null}
         items={items}
         initialIndex={viewerIndex ?? 0}
-        onClose={() => setViewerIndex(null)}
+        onClose={handleCloseViewer}
       />
 
       <AlbumPickerModal
         visible={albumPickerOpen}
         mediaIds={selectedList}
-        onClose={() => setAlbumPickerOpen(false)}
-        onDone={() => clearSelection()}
+        onClose={handleCloseAlbumPicker}
+        onDone={clearSelection}
       />
     </View>
   );
@@ -413,6 +468,9 @@ const styles = StyleSheet.create({
   },
   listWrap: {
     flex: 1,
+  },
+  listContent: {
+    paddingBottom: 12,
   },
   dayHeader: {
     flexDirection: 'row',
@@ -475,6 +533,7 @@ const styles = StyleSheet.create({
     paddingHorizontal: 14,
     paddingVertical: 7,
     borderRadius: 18,
+    borderCurve: 'continuous',
   },
   emptyBox: {
     alignItems: 'center',

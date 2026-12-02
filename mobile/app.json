@@ -56,6 +56,15 @@
         {
           "photosPermission": "Allow Lumina Photos to pick photos and videos to upload."
         }
+      ],
+      "expo-font",
+      [
+        "expo-build-properties",
+        {
+          "android": {
+            "usesCleartextTraffic": true
+          }
+        }
       ]
     ]
   }

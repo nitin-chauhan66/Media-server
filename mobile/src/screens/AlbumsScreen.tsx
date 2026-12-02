@@ -1,21 +1,28 @@
 import { MaterialIcons } from '@expo/vector-icons';
+import { FlashList } from '@shopify/flash-list';
 import { Image } from 'expo-image';
 import React, { useCallback, useEffect, useMemo, useState } from 'react';
 import {
   ActivityIndicator,
   Alert,
-  Dimensions,
-  FlatList,
   Modal,
   Pressable,
   StyleSheet,
   Text,
   TextInput,
+  useWindowDimensions,
   View,
 } from 'react-native';
 import { useSafeAreaInsets } from 'react-native-safe-area-context';
 import { MediaTimelineGrid } from '../components/MediaTimelineGrid';
-import { useApp } from '../context/AppContext';
+import {
+  useAppActions,
+  useAppAuth,
+  useLibrary,
+  useTheme,
+  useTransferStatus,
+} from '../context/AppContext';
+import type { LuminaColors } from '../theme/tokens';
 import type { Album, MediaItem } from '../types/media';
 
 type CollectionView =
@@ -24,21 +31,153 @@ type CollectionView =
   | { kind: 'trash' }
   | { kind: 'album'; album: Album };
 
+const albumKeyExtractor = (a: Album) => a.id;
+
+interface AlbumCardProps {
+  album: Album;
+  cardWidth: number;
+  isRightCol: boolean;
+  coverUrl: string | null;
+  authHeaders: Record<string, string>;
+  colors: LuminaColors;
+  onPress: (album: Album) => void;
+  onLongPress: (album: Album) => void;
+}
+
+const AlbumCard = React.memo<AlbumCardProps>(function AlbumCard({
+  album,
+  cardWidth,
+  isRightCol,
+  coverUrl,
+  authHeaders,
+  colors,
+  onPress,
+  onLongPress,
+}) {
+  const handlePress = useCallback(() => onPress(album), [onPress, album]);
+  const handleLongPress = useCallback(() => onLongPress(album), [onLongPress, album]);
+
+  const coverSource = useMemo(
+    () =>
+      coverUrl && album.cover_media_id
+        ? {
+            uri: coverUrl,
+            headers: authHeaders,
+            cacheKey: `${album.cover_media_id}-md`,
+          }
+        : null,
+    [coverUrl, album.cover_media_id, authHeaders],
+  );
+
+  return (
+    <View style={[styles.albumSlot, isRightCol ? styles.albumSlotRight : styles.albumSlotLeft]}>
+      <Pressable
+        onPress={handlePress}
+        onLongPress={handleLongPress}
+        style={{ width: cardWidth }}
+      >
+        <View
+          style={[
+            styles.albumCover,
+            {
+              width: cardWidth,
+              height: cardWidth,
+              backgroundColor: colors.surfaceContainer,
+            },
+          ]}
+        >
+          {coverSource ? (
+            <Image
+              source={coverSource}
+              style={styles.coverImage}
+              contentFit="cover"
+              cachePolicy="memory-disk"
+            />
+          ) : (
+            <MaterialIcons name="photo-album" size={40} color={colors.outline} />
+          )}
+        </View>
+        <Text style={[styles.albumName, { color: colors.onSurface }]} numberOfLines={1}>
+          {album.name}
+        </Text>
+        <Text style={[styles.albumMeta, { color: colors.onSurfaceVariant }]}>
+          {album.item_count} item{album.item_count === 1 ? '' : 's'}
+        </Text>
+      </Pressable>
+    </View>
+  );
+});
+
+const UtilityCard = React.memo<{
+  icon: keyof typeof MaterialIcons.glyphMap;
+  iconColor: string;
+  label: string;
+  count: number;
+  colors: LuminaColors;
+  onPress: () => void;
+}>(function UtilityCard({ icon, iconColor, label, count, colors, onPress }) {
+  return (
+    <Pressable
+      onPress={onPress}
+      style={[styles.utilCard, { backgroundColor: colors.surfaceContainer }]}
+    >
+      <MaterialIcons name={icon} size={22} color={iconColor} />
+      <Text style={[styles.utilLabel, { color: colors.onSurface }]}>{label}</Text>
+      <Text style={[styles.utilCount, { color: colors.onSurfaceVariant }]}>{count}</Text>
+    </Pressable>
+  );
+});
+
+const RenameAlbumModal = React.memo<{
+  visible: boolean;
+  value: string;
+  onChangeText: (v: string) => void;
+  onCancel: () => void;
+  onSubmit: () => void;
+  colors: LuminaColors;
+}>(function RenameAlbumModal({ visible, value, onChangeText, onCancel, onSubmit, colors }) {
+  return (
+    <Modal visible={visible} transparent animationType="fade" onRequestClose={onCancel}>
+      <Pressable style={[styles.modalBackdrop, { backgroundColor: colors.scrim }]} onPress={onCancel}>
+        <Pressable
+          style={[styles.dialog, { backgroundColor: colors.surface }]}
+          onPress={(e) => e.stopPropagation()}
+        >
+          <Text style={[styles.dialogTitle, { color: colors.onSurface }]}>Rename album</Text>
+          <TextInput
+            value={value}
+            onChangeText={onChangeText}
+            placeholder="Album title"
+            placeholderTextColor={colors.outline}
+            style={[styles.dialogInput, { color: colors.onSurface, borderColor: colors.outlineVariant }]}
+            autoFocus
+            onSubmitEditing={onSubmit}
+          />
+          <View style={styles.dialogActions}>
+            <Pressable onPress={onCancel} style={styles.dialogBtn}>
+              <Text style={{ color: colors.onSurfaceVariant, fontWeight: '600' }}>Cancel</Text>
+            </Pressable>
+            <Pressable
+              onPress={onSubmit}
+              style={[styles.dialogPrimary, { backgroundColor: colors.primary }]}
+            >
+              <Text style={{ color: colors.onPrimary, fontWeight: '600' }}>Save</Text>
+            </Pressable>
+          </View>
+        </Pressable>
+      </Pressable>
+    </Modal>
+  );
+});
+
 export const AlbumsScreen: React.FC = () => {
-  const {
-    colors,
-    client,
-    albums,
-    favoriteMedia,
-    videoMedia,
-    trashedMedia,
-    refreshLibrary,
-    syncing,
-    createAlbum,
-    renameAlbum,
-    deleteAlbum,
-  } = useApp();
+  const { colors } = useTheme();
+  const { client } = useAppAuth();
+  const { albums, favoriteMedia, videoMedia, trashedMedia } = useLibrary();
+  const { syncing } = useTransferStatus();
+  const { refreshLibrary, createAlbum, renameAlbum, deleteAlbum } = useAppActions();
   const insets = useSafeAreaInsets();
+  const { width: screenWidth } = useWindowDimensions();
 
   const [activeView, setActiveView] = useState<CollectionView | null>(null);
   const [albumItems, setAlbumItems] = useState<MediaItem[]>([]);
@@ -50,7 +189,7 @@ export const AlbumsScreen: React.FC = () => {
   const [renameDraft, setRenameDraft] = useState('');
 
   const authHeaders = useMemo(() => client.getAuthHeaders(), [client]);
-  const cardWidth = Math.floor((Dimensions.get('window').width - 16 * 2 - 12) / 2);
+  const cardWidth = Math.floor((screenWidth - 32 - 12) / 2);
 
   const loadAlbumItems = useCallback(
     async (albumId: string) => {
@@ -71,15 +210,15 @@ export const AlbumsScreen: React.FC = () => {
     }
   }, [activeView, loadAlbumItems]);
 
-  const handleCreateAlbum = async () => {
+  const handleCreateAlbum = useCallback(async () => {
     const trimmed = albumNameDraft.trim();
     if (!trimmed) return;
     await createAlbum(trimmed);
     setAlbumNameDraft('');
     setCreateOpen(false);
-  };
+  }, [albumNameDraft, createAlbum]);
 
-  const handleRenameAlbum = async () => {
+  const handleRenameAlbum = useCallback(async () => {
     if (!renameTarget) return;
     const trimmed = renameDraft.trim();
     if (!trimmed) return;
@@ -89,27 +228,116 @@ export const AlbumsScreen: React.FC = () => {
     }
     setRenameTarget(null);
     setRenameDraft('');
-  };
+  }, [renameTarget, renameDraft, renameAlbum, activeView]);
 
-  const handleDeleteAlbum = (album: Album) => {
-    Alert.alert(
-      'Delete album?',
-      `Delete "${album.name}"? Photos inside remain in your library.`,
-      [
-        { text: 'Cancel', style: 'cancel' },
-        {
-          text: 'Delete',
-          style: 'destructive',
-          onPress: async () => {
-            await deleteAlbum(album.id);
-            if (activeView?.kind === 'album' && activeView.album.id === album.id) {
-              setActiveView(null);
-            }
+  const handleDeleteAlbum = useCallback(
+    (album: Album) => {
+      Alert.alert(
+        'Delete album?',
+        `Delete "${album.name}"? Photos inside remain in your library.`,
+        [
+          { text: 'Cancel', style: 'cancel' },
+          {
+            text: 'Delete',
+            style: 'destructive',
+            onPress: async () => {
+              await deleteAlbum(album.id);
+              if (activeView?.kind === 'album' && activeView.album.id === album.id) {
+                setActiveView(null);
+              }
+            },
           },
-        },
-      ],
-    );
-  };
+        ],
+      );
+    },
+    [deleteAlbum, activeView],
+  );
+
+  const handleOpenAlbum = useCallback((album: Album) => {
+    setActiveView({ kind: 'album', album });
+  }, []);
+
+  const handleOpenFavorites = useCallback(() => setActiveView({ kind: 'favorites' }), []);
+  const handleOpenVideos = useCallback(() => setActiveView({ kind: 'videos' }), []);
+  const handleOpenTrash = useCallback(() => setActiveView({ kind: 'trash' }), []);
+  const handleRefreshAll = useCallback(() => refreshLibrary(false), [refreshLibrary]);
+
+  const listHeader = useMemo(
+    () => (
+      <View style={styles.utilities}>
+        <View style={styles.utilGrid}>
+          <UtilityCard
+            icon="star"
+            iconColor="#fbbc04"
+            label="Favorites"
+            count={favoriteMedia.length}
+            colors={colors}
+            onPress={handleOpenFavorites}
+          />
+          <UtilityCard
+            icon="videocam"
+            iconColor={colors.primary}
+            label="Videos"
+            count={videoMedia.length}
+            colors={colors}
+            onPress={handleOpenVideos}
+          />
+          <UtilityCard
+            icon="delete-outline"
+            iconColor={colors.error}
+            label="Trash"
+            count={trashedMedia.length}
+            colors={colors}
+            onPress={handleOpenTrash}
+          />
+        </View>
+        <Text style={[styles.sectionTitle, { color: colors.onSurface }]}>Albums</Text>
+      </View>
+    ),
+    [
+      favoriteMedia.length,
+      videoMedia.length,
+      trashedMedia.length,
+      colors,
+      handleOpenFavorites,
+      handleOpenVideos,
+      handleOpenTrash,
+    ],
+  );
+
+  const listEmpty = useMemo(
+    () => (
+      <View style={styles.emptyBox}>
+        <MaterialIcons name="photo-album" size={48} color={colors.outline} />
+        <Text style={[styles.emptyTitle, { color: colors.onSurface }]}>No albums yet</Text>
+        <Text style={[styles.emptySub, { color: colors.onSurfaceVariant }]}>
+          Create an album to group trips, events, and highlights.
+        </Text>
+      </View>
+    ),
+    [colors.outline, colors.onSurface, colors.onSurfaceVariant],
+  );
+
+  const renderAlbumItem = useCallback(
+    ({ item, index }: { item: Album; index: number }) => (
+      <AlbumCard
+        album={item}
+        cardWidth={cardWidth}
+        isRightCol={index % 2 === 1}
+        coverUrl={item.cover_media_id ? client.getThumbUrl(item.cover_media_id, 'md') : null}
+        authHeaders={authHeaders}
+        colors={colors}
+        onPress={handleOpenAlbum}
+        onLongPress={handleDeleteAlbum}
+      />
+    ),
+    [cardWidth, client, authHeaders, colors, handleOpenAlbum, handleDeleteAlbum],
+  );
+
+  const albumExtraData = useMemo(
+    () => ({ cardWidth, colors }),
+    [cardWidth, colors],
+  );
 
   // Sub-view for Favorites, Videos, Trash, or Album detail
   if (activeView) {
@@ -146,6 +374,9 @@ export const AlbumsScreen: React.FC = () => {
       emptyTitle = 'Album is empty';
       emptySubtitle = 'Long-press photos in the Photos tab to add them to this album.';
     }
+
+    const viewKey =
+      activeView.kind === 'album' ? `album:${activeView.album.id}` : activeView.kind;
 
     return (
       <View style={[styles.root, { backgroundColor: colors.background }]}>
@@ -195,6 +426,7 @@ export const AlbumsScreen: React.FC = () => {
           </View>
         ) : (
           <MediaTimelineGrid
+            key={viewKey}
             items={viewItems}
             emptyIcon={emptyIcon}
             emptyTitle={emptyTitle}
@@ -249,93 +481,17 @@ export const AlbumsScreen: React.FC = () => {
         </Pressable>
       </View>
 
-      <FlatList
+      <FlashList
         data={albums}
-        keyExtractor={(a) => a.id}
+        keyExtractor={albumKeyExtractor}
         numColumns={2}
+        extraData={albumExtraData}
         contentContainerStyle={styles.gridContent}
-        columnWrapperStyle={styles.gridRow}
-        onRefresh={() => refreshLibrary(false)}
+        onRefresh={handleRefreshAll}
         refreshing={syncing}
-        ListHeaderComponent={
-          <View style={styles.utilities}>
-            <View style={styles.utilGrid}>
-              <UtilityCard
-                icon="star"
-                iconColor="#fbbc04"
-                label="Favorites"
-                count={favoriteMedia.length}
-                colors={colors}
-                onPress={() => setActiveView({ kind: 'favorites' })}
-              />
-              <UtilityCard
-                icon="videocam"
-                iconColor={colors.primary}
-                label="Videos"
-                count={videoMedia.length}
-                colors={colors}
-                onPress={() => setActiveView({ kind: 'videos' })}
-              />
-              <UtilityCard
-                icon="delete-outline"
-                iconColor={colors.error}
-                label="Trash"
-                count={trashedMedia.length}
-                colors={colors}
-                onPress={() => setActiveView({ kind: 'trash' })}
-              />
-            </View>
-            <Text style={[styles.sectionTitle, { color: colors.onSurface }]}>Albums</Text>
-          </View>
-        }
-        ListEmptyComponent={
-          <View style={styles.emptyBox}>
-            <MaterialIcons name="photo-album" size={48} color={colors.outline} />
-            <Text style={[styles.emptyTitle, { color: colors.onSurface }]}>No albums yet</Text>
-            <Text style={[styles.emptySub, { color: colors.onSurfaceVariant }]}>
-              Create an album to group trips, events, and highlights.
-            </Text>
-          </View>
-        }
-        renderItem={({ item }) => (
-          <Pressable
-            onPress={() => setActiveView({ kind: 'album', album: item })}
-            onLongPress={() => handleDeleteAlbum(item)}
-            style={[styles.albumCard, { width: cardWidth }]}
-          >
-            <View
-              style={[
-                styles.albumCover,
-                {
-                  width: cardWidth,
-                  height: cardWidth,
-                  backgroundColor: colors.surfaceContainer,
-                },
-              ]}
-            >
-              {item.cover_media_id ? (
-                <Image
-                  source={{
-                    uri: client.getThumbUrl(item.cover_media_id, 'md'),
-                    headers: authHeaders,
-                    cacheKey: `${item.cover_media_id}-md`,
-                  }}
-                  style={styles.coverImage}
-                  contentFit="cover"
-                  cachePolicy="memory-disk"
-                />
-              ) : (
-                <MaterialIcons name="photo-album" size={40} color={colors.outline} />
-              )}
-            </View>
-            <Text style={[styles.albumName, { color: colors.onSurface }]} numberOfLines={1}>
-              {item.name}
-            </Text>
-            <Text style={[styles.albumMeta, { color: colors.onSurfaceVariant }]}>
-              {item.item_count} item{item.item_count === 1 ? '' : 's'}
-            </Text>
-          </Pressable>
-        )}
+        ListHeaderComponent={listHeader}
+        ListEmptyComponent={listEmpty}
+        renderItem={renderAlbumItem}
       />
 
       <Modal visible={createOpen} transparent animationType="fade" onRequestClose={() => setCreateOpen(false)}>
@@ -378,64 +534,6 @@ export const AlbumsScreen: React.FC = () => {
   );
 };
 
-const UtilityCard: React.FC<{
-  icon: keyof typeof MaterialIcons.glyphMap;
-  iconColor: string;
-  label: string;
-  count: number;
-  colors: ReturnType<typeof useApp>['colors'];
-  onPress: () => void;
-}> = ({ icon, iconColor, label, count, colors, onPress }) => (
-  <Pressable
-    onPress={onPress}
-    style={[styles.utilCard, { backgroundColor: colors.surfaceContainer }]}
-  >
-    <MaterialIcons name={icon} size={22} color={iconColor} />
-    <Text style={[styles.utilLabel, { color: colors.onSurface }]}>{label}</Text>
-    <Text style={[styles.utilCount, { color: colors.onSurfaceVariant }]}>{count}</Text>
-  </Pressable>
-);
-
-const RenameAlbumModal: React.FC<{
-  visible: boolean;
-  value: string;
-  onChangeText: (v: string) => void;
-  onCancel: () => void;
-  onSubmit: () => void;
-  colors: ReturnType<typeof useApp>['colors'];
-}> = ({ visible, value, onChangeText, onCancel, onSubmit, colors }) => (
-  <Modal visible={visible} transparent animationType="fade" onRequestClose={onCancel}>
-    <Pressable style={[styles.modalBackdrop, { backgroundColor: colors.scrim }]} onPress={onCancel}>
-      <Pressable
-        style={[styles.dialog, { backgroundColor: colors.surface }]}
-        onPress={(e) => e.stopPropagation()}
-      >
-        <Text style={[styles.dialogTitle, { color: colors.onSurface }]}>Rename album</Text>
-        <TextInput
-          value={value}
-          onChangeText={onChangeText}
-          placeholder="Album title"
-          placeholderTextColor={colors.outline}
-          style={[styles.dialogInput, { color: colors.onSurface, borderColor: colors.outlineVariant }]}
-          autoFocus
-          onSubmitEditing={onSubmit}
-        />
-        <View style={styles.dialogActions}>
-          <Pressable onPress={onCancel} style={styles.dialogBtn}>
-            <Text style={{ color: colors.onSurfaceVariant, fontWeight: '600' }}>Cancel</Text>
-          </Pressable>
-          <Pressable
-            onPress={onSubmit}
-            style={[styles.dialogPrimary, { backgroundColor: colors.primary }]}
-          >
-            <Text style={{ color: colors.onPrimary, fontWeight: '600' }}>Save</Text>
-          </Pressable>
-        </View>
-      </Pressable>
-    </Pressable>
-  </Modal>
-);
-
 const styles = StyleSheet.create({
   root: {
     flex: 1,
@@ -464,6 +562,7 @@ const styles = StyleSheet.create({
     paddingHorizontal: 14,
     paddingVertical: 8,
     borderRadius: 20,
+    borderCurve: 'continuous',
   },
   newAlbumLabel: {
     fontSize: 13,
@@ -499,9 +598,14 @@ const styles = StyleSheet.create({
     paddingHorizontal: 16,
     paddingBottom: 28,
   },
-  gridRow: {
-    justifyContent: 'space-between',
+  albumSlot: {
     marginBottom: 18,
+  },
+  albumSlotLeft: {
+    paddingRight: 6,
+  },
+  albumSlotRight: {
+    paddingLeft: 6,
   },
   utilities: {
     paddingTop: 14,
@@ -513,6 +617,7 @@ const styles = StyleSheet.create({
   utilCard: {
     flex: 1,
     borderRadius: 16,
+    borderCurve: 'continuous',
     padding: 12,
     gap: 4,
   },
@@ -530,9 +635,9 @@ const styles = StyleSheet.create({
     marginTop: 22,
     marginBottom: 12,
   },
-  albumCard: {},
   albumCover: {
     borderRadius: 16,
+    borderCurve: 'continuous',
     overflow: 'hidden',
     alignItems: 'center',
     justifyContent: 'center',
@@ -571,6 +676,7 @@ const styles = StyleSheet.create({
   },
   dialog: {
     borderRadius: 24,
+    borderCurve: 'continuous',
     padding: 22,
   },
   dialogTitle: {
@@ -581,6 +687,7 @@ const styles = StyleSheet.create({
   dialogInput: {
     borderWidth: 1,
     borderRadius: 12,
+    borderCurve: 'continuous',
     paddingHorizontal: 14,
     paddingVertical: 11,
     fontSize: 15,
@@ -599,5 +706,6 @@ const styles = StyleSheet.create({
     paddingHorizontal: 18,
     paddingVertical: 10,
     borderRadius: 20,
+    borderCurve: 'continuous',
   },
 });

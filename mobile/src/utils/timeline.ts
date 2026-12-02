@@ -1,5 +1,10 @@
 import type { MediaItem } from '../types/media';
-import { extractLocalDateKey, formatDayHeading, formatMonthBubble } from './format';
+import {
+  extractLocalDateKey,
+  formatDayHeading,
+  formatMonthBubble,
+  getTodayReference,
+} from './format';
 
 export type TimelineRow =
   | {
@@ -33,6 +38,7 @@ export function buildTimelineLayout(items: MediaItem[]): TimelineLayout {
   const rows: TimelineRow[] = [];
   const anchors: ScrubberAnchor[] = [];
   const indexById = new Map<string, number>();
+  const todayRef = getTodayReference();
 
   let currentDay = '';
   let currentHeader: Extract<TimelineRow, { type: 'header' }> | null = null;
@@ -49,7 +55,7 @@ export function buildTimelineLayout(items: MediaItem[]): TimelineLayout {
         type: 'header',
         id: `hdr:${dateKey}`,
         dateKey,
-        title: formatDayHeading(dateKey),
+        title: formatDayHeading(dateKey, todayRef),
         itemIds: [],
       };
       rows.push(currentHeader);

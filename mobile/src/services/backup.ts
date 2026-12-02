@@ -1,5 +1,4 @@
 import * as BackgroundTask from 'expo-background-task';
-import * as Crypto from 'expo-crypto';
 import { File } from 'expo-file-system';
 import * as MediaLibrary from 'expo-media-library';
 import * as Network from 'expo-network';
@@ -20,14 +19,7 @@ export const LUMINA_BACKUP_TASK = 'lumina-camera-roll-backup-v1';
 const BATCH_SCAN_LIMIT = 60;
 const MAX_UPLOADS_PER_CYCLE = 25;
 
-function bufferToHex(buf: ArrayBuffer): string {
-  const bytes = new Uint8Array(buf);
-  let hex = '';
-  for (let i = 0; i < bytes.length; i++) {
-    hex += bytes[i].toString(16).padStart(2, '0');
-  }
-  return hex;
-}
+let backupInFlight: Promise<BackupProgress> | null = null;
 
 function guessMimeType(filename: string, mediaType: MediaLibrary.MediaType): string {
   const ext = filename.split('.').pop()?.toLowerCase() ?? '';
@@ -57,9 +49,7 @@ function guessMimeType(filename: string, mediaType: MediaLibrary.MediaType): str
 
 export async function computeFileSha256(localUri: string): Promise<string> {
   const file = new File(localUri);
-  const bytes = await file.arrayBuffer();
-  const digest = await Crypto.digest(Crypto.CryptoDigestAlgorithm.SHA256, bytes);
-  return bufferToHex(digest);
+  return file.digest('SHA-256');
 }
 
 export interface BackupRunOptions {
@@ -70,6 +60,17 @@ export interface BackupRunOptions {
 }
 
 export async function runBackupCycle(options: BackupRunOptions = {}): Promise<BackupProgress> {
+  if (backupInFlight) {
+    return backupInFlight;
+  }
+  const run = runBackupCycleInternal(options).finally(() => {
+    backupInFlight = null;
+  });
+  backupInFlight = run;
+  return run;
+}
+
+async function runBackupCycleInternal(options: BackupRunOptions = {}): Promise<BackupProgress> {
   const emit = (p: BackupProgress) => {
     options.onProgress?.(p);
     return p;

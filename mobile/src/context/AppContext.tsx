@@ -15,6 +15,7 @@ import {
   getServerUrl,
   getSyncCursor,
   getThemePreference,
+  isMediaCacheTruncated,
   setAuthToken,
   setBackupSettings,
   setCachedAlbums,
@@ -38,7 +39,7 @@ import type {
   UserInfo,
 } from '../types/media';
 
-interface UploadStatus {
+export interface UploadStatus {
   active: boolean;
   completed: number;
   total: number;
@@ -46,17 +47,22 @@ interface UploadStatus {
   currentName?: string;
 }
 
-interface AppContextValue {
+export interface ThemeContextValue {
+  colors: LuminaColors;
+  themePref: ThemePreference;
+  setThemePref: (pref: ThemePreference) => Promise<void>;
+}
+
+export interface AppAuthContextValue {
   ready: boolean;
   serverUrl: string | null;
   user: UserInfo | null;
   client: LuminaClient;
-  colors: LuminaColors;
-  themePref: ThemePreference;
-  setThemePref: (pref: ThemePreference) => Promise<void>;
+}
+
+export interface LibraryContextValue {
   gridColumns: GridDensity;
   setGridColumns: (cols: GridDensity) => Promise<void>;
-
   allMedia: MediaItem[];
   activeMedia: MediaItem[];
   favoriteMedia: MediaItem[];
@@ -64,19 +70,24 @@ interface AppContextValue {
   trashedMedia: MediaItem[];
   buckets: TimelineBucket[];
   albums: Album[];
+}
+
+export interface TransferStatusContextValue {
   systemSpecs: SystemSpecs | null;
   syncing: boolean;
   syncError: string | null;
-
   uploadStatus: UploadStatus;
   backupSettings: BackupSettings;
   backupProgress: BackupProgress;
+}
 
+export interface AppActionsContextValue {
   connectAndSignIn: (params: {
     serverUrl: string;
     token: string;
     user: UserInfo;
   }) => Promise<void>;
+  updateServerUrl: (rawUrl: string) => Promise<'connected' | 'needs_auth'>;
   signOut: () => Promise<void>;
   refreshLibrary: (fullResync?: boolean) => Promise<void>;
   refreshSpecs: () => Promise<void>;
@@ -86,19 +97,21 @@ interface AppContextValue {
   deleteMediaPermanently: (id: string) => Promise<void>;
   emptyTrash: () => Promise<number>;
   updateCaption: (id: string, caption: string) => Promise<MediaItem | null>;
-
   createAlbum: (name: string, description?: string) => Promise<Album>;
   renameAlbum: (id: string, name: string) => Promise<Album>;
   deleteAlbum: (id: string) => Promise<void>;
   addItemsToAlbum: (albumId: string, mediaIds: string[]) => Promise<number>;
   removeItemFromAlbum: (albumId: string, mediaId: string) => Promise<void>;
-
   pickAndUploadMedia: () => Promise<{ uploaded: number; failed: number }>;
   updateBackupSettings: (patch: Partial<BackupSettings>) => Promise<void>;
   triggerBackup: (forceManual?: boolean) => Promise<BackupProgress>;
 }
 
-const AppContext = createContext<AppContextValue | null>(null);
+const ThemeContext = createContext<ThemeContextValue | null>(null);
+const AppAuthContext = createContext<AppAuthContextValue | null>(null);
+const LibraryContext = createContext<LibraryContextValue | null>(null);
+const TransferStatusContext = createContext<TransferStatusContextValue | null>(null);
+const AppActionsContext = createContext<AppActionsContextValue | null>(null);
 
 function sortMediaDesc(items: MediaItem[]): MediaItem[] {
   return [...items].sort((a, b) => {
@@ -158,6 +171,16 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
   const syncInFlightRef = useRef(false);
   const allMediaRef = useRef<MediaItem[]>([]);
   allMediaRef.current = allMedia;
+  const backupSettingsRef = useRef<BackupSettings>(DEFAULT_BACKUP_SETTINGS);
+  backupSettingsRef.current = backupSettings;
+
+  const commitMedia = useCallback((next: MediaItem[], persist = true) => {
+    allMediaRef.current = next;
+    setAllMedia(next);
+    if (persist) {
+      setCachedMedia(next).catch(() => {});
+    }
+  }, []);
 
   const colors = useMemo(() => {
     const useDark =
@@ -165,16 +188,29 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
     return useDark ? DARK_COLORS : LIGHT_COLORS;
   }, [themePref, systemScheme]);
 
-  const activeMedia = useMemo(() => allMedia.filter((m) => !m.is_trashed), [allMedia]);
-  const favoriteMedia = useMemo(
-    () => allMedia.filter((m) => !m.is_trashed && m.is_favorite),
-    [allMedia],
-  );
-  const videoMedia = useMemo(
-    () => allMedia.filter((m) => !m.is_trashed && m.kind === 'video'),
-    [allMedia],
-  );
-  const trashedMedia = useMemo(() => allMedia.filter((m) => m.is_trashed), [allMedia]);
+  // Single-pass derivation of all media collections
+  const { activeMedia, favoriteMedia, videoMedia, trashedMedia } = useMemo(() => {
+    const active: MediaItem[] = [];
+    const favorites: MediaItem[] = [];
+    const videos: MediaItem[] = [];
+    const trashed: MediaItem[] = [];
+    for (let i = 0; i < allMedia.length; i++) {
+      const m = allMedia[i];
+      if (m.is_trashed) {
+        trashed.push(m);
+      } else {
+        active.push(m);
+        if (m.is_favorite) favorites.push(m);
+        if (m.kind === 'video') videos.push(m);
+      }
+    }
+    return {
+      activeMedia: active,
+      favoriteMedia: favorites,
+      videoMedia: videos,
+      trashedMedia: trashed,
+    };
+  }, [allMedia]);
 
   const signOut = useCallback(async () => {
     await clientRef.current.logout();
@@ -182,6 +218,7 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
     await clearSessionCaches();
     await syncBackgroundBackupRegistration(false);
     setUser(null);
+    allMediaRef.current = [];
     setAllMedia([]);
     setAlbums([]);
     setBuckets([]);
@@ -203,7 +240,6 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
         let currentItems = fullResync ? [] : allMediaRef.current;
 
         if (!storedCursor || currentItems.length === 0) {
-          // Initial full paginated sync
           const collected: MediaItem[] = [];
           let offset = 0;
           let hasMore = true;
@@ -224,7 +260,6 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
           currentItems = sortMediaDesc(collected);
           nextCursor = serverTime;
         } else {
-          // Fast delta sync
           const changed: MediaItem[] = [];
           const deleted: string[] = [];
           let offset = 0;
@@ -256,6 +291,7 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
           clientRef.current.getTimelineBuckets({ trashed: false }),
         ]);
 
+        allMediaRef.current = currentItems;
         setAllMedia(currentItems);
         setAlbums(albumList);
         setBuckets(bucketList);
@@ -292,51 +328,61 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
   useEffect(() => {
     let mounted = true;
     (async () => {
-      const [savedUrl, token, cachedUser, pref, cols, cachedMedia, cachedAlbums, bSettings] =
-        await Promise.all([
-          getServerUrl(),
-          getAuthToken(),
-          getCachedUser(),
-          getThemePreference(),
-          getGridDensity(),
-          getCachedMedia(),
-          getCachedAlbums(),
-          getBackupSettings(),
-        ]);
+      try {
+        const [savedUrl, token, cachedUser, pref, cols, cachedMedia, cacheTruncated, cachedAlbums, bSettings] =
+          await Promise.all([
+            getServerUrl().catch(() => null),
+            getAuthToken().catch(() => null),
+            getCachedUser().catch(() => null),
+            getThemePreference().catch(() => 'system' as ThemePreference),
+            getGridDensity().catch(() => 3 as GridDensity),
+            getCachedMedia().catch(() => [] as MediaItem[]),
+            isMediaCacheTruncated().catch(() => false),
+            getCachedAlbums().catch(() => [] as Album[]),
+            getBackupSettings().catch(() => DEFAULT_BACKUP_SETTINGS),
+          ]);
 
-      if (!mounted) return;
-      setThemePrefState(pref);
-      setGridColumnsState(cols);
-      setBackupSettingsState(bSettings);
+        if (!mounted) return;
+        setThemePrefState(pref);
+        setGridColumnsState(cols);
+        backupSettingsRef.current = bSettings;
+        setBackupSettingsState(bSettings);
 
-      if (savedUrl) {
-        const norm = normalizeServerUrl(savedUrl);
-        clientRef.current.setBaseUrl(norm);
-        setServerUrlState(norm);
-      }
-
-      if (savedUrl && token && cachedUser) {
-        clientRef.current.setToken(token);
-        setUser(cachedUser);
-        if (cachedMedia.length > 0) setAllMedia(cachedMedia);
-        if (cachedAlbums.length > 0) setAlbums(cachedAlbums);
-        setReady(true);
-
-        // Background verify & delta sync
-        try {
-          const freshUser = await clientRef.current.me();
-          if (!mounted) return;
-          setUser(freshUser);
-          await setCachedUser(freshUser);
-          await refreshLibrary(false);
-          await syncBackgroundBackupRegistration(bSettings.enabled);
-        } catch (err) {
-          if (err instanceof ApiError && err.status === 401) {
-            await signOut();
+        if (savedUrl) {
+          const norm = normalizeServerUrl(savedUrl);
+          if (norm) {
+            clientRef.current.setBaseUrl(norm);
+            setServerUrlState(norm);
           }
         }
-      } else {
-        setReady(true);
+
+        if (savedUrl && token && cachedUser) {
+          clientRef.current.setToken(token);
+          setUser(cachedUser);
+          if (cachedMedia.length > 0) {
+            allMediaRef.current = cachedMedia;
+            setAllMedia(cachedMedia);
+          }
+          if (cachedAlbums.length > 0) setAlbums(cachedAlbums);
+          setReady(true);
+
+          try {
+            const freshUser = await clientRef.current.me();
+            if (!mounted) return;
+            setUser(freshUser);
+            await setCachedUser(freshUser);
+            await refreshLibrary(cacheTruncated);
+            await syncBackgroundBackupRegistration(bSettings.enabled);
+          } catch (err) {
+            if (err instanceof ApiError && err.status === 401) {
+              await signOut();
+            }
+          }
+        }
+      } finally {
+        if (mounted) {
+          setReady(true);
+        }
       }
     })();
 
@@ -355,17 +401,21 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
             forceManual: false,
             onProgress: setBackupProgress,
             onItemUploaded: (item) => {
-              setAllMedia((prev) => mergeDeltaMedia(prev, [item], []));
+              const next = mergeDeltaMedia(allMediaRef.current, [item], []);
+              commitMedia(next);
             },
-          }).then(async () => {
-            const latest = await getBackupSettings();
-            setBackupSettingsState(latest);
-          });
+          })
+            .then(async () => {
+              const latest = await getBackupSettings();
+              backupSettingsRef.current = latest;
+              setBackupSettingsState(latest);
+            })
+            .catch(() => {});
         }
       }
     });
     return () => sub.remove();
-  }, [user, backupSettings.enabled, refreshLibrary]);
+  }, [user, backupSettings.enabled, refreshLibrary, commitMedia]);
 
   const connectAndSignIn = useCallback(
     async ({
@@ -378,10 +428,18 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
       user: UserInfo;
     }) => {
       const norm = normalizeServerUrl(serverUrl);
+      if (!norm) {
+        throw new Error('Invalid server URL');
+      }
       clientRef.current.setBaseUrl(norm);
       clientRef.current.setToken(token);
       setServerUrlState(norm);
       setUser(nextUser);
+      allMediaRef.current = [];
+      setAllMedia([]);
+      setAlbums([]);
+      setBuckets([]);
+      setSystemSpecs(null);
       await Promise.all([
         setServerUrl(norm),
         setAuthToken(token),
@@ -391,6 +449,52 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
       await refreshLibrary(true);
       const bSettings = await getBackupSettings();
       await syncBackgroundBackupRegistration(bSettings.enabled);
+    },
+    [refreshLibrary],
+  );
+
+  const updateServerUrl = useCallback(
+    async (rawUrl: string): Promise<'connected' | 'needs_auth'> => {
+      const norm = normalizeServerUrl(rawUrl);
+      if (!norm) {
+        throw new Error('Enter a valid server URL (e.g. http://192.168.1.50:8181)');
+      }
+
+      const token = clientRef.current.getToken();
+      const probe = new LuminaClient(norm, token);
+      await probe.health();
+
+      if (token) {
+        try {
+          const freshUser = await probe.me();
+          clientRef.current.setBaseUrl(norm);
+          setServerUrlState(norm);
+          setUser(freshUser);
+          await Promise.all([setServerUrl(norm), setCachedUser(freshUser)]);
+          await refreshLibrary(false);
+          return 'connected';
+        } catch (err) {
+          if (!(err instanceof ApiError && err.status === 401)) {
+            throw err;
+          }
+        }
+      }
+
+      // Different server or expired token: switch to AuthScreen prefilled with new URL
+      clientRef.current.setBaseUrl(norm);
+      clientRef.current.setToken(null);
+      await clearSessionCaches();
+      await syncBackgroundBackupRegistration(false);
+      await setServerUrl(norm);
+      setServerUrlState(norm);
+      setUser(null);
+      allMediaRef.current = [];
+      setAllMedia([]);
+      setAlbums([]);
+      setBuckets([]);
+      setSystemSpecs(null);
+      setSyncError(null);
+      return 'needs_auth';
     },
     [refreshLibrary],
   );
@@ -405,69 +509,98 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
     await setGridDensity(cols);
   }, []);
 
-  const toggleFavorite = useCallback(async (item: MediaItem) => {
-    const nextFav = !item.is_favorite;
-    setAllMedia((prev) =>
-      prev.map((m) => (m.id === item.id ? { ...m, is_favorite: nextFav } : m)),
-    );
-    try {
-      const updated = await clientRef.current.updateMedia(item.id, { is_favorite: nextFav });
-      setAllMedia((prev) => prev.map((m) => (m.id === item.id ? updated : m)));
-    } catch {
-      setAllMedia((prev) =>
-        prev.map((m) => (m.id === item.id ? { ...m, is_favorite: item.is_favorite } : m)),
+  const toggleFavorite = useCallback(
+    async (item: MediaItem) => {
+      const nextFav = !item.is_favorite;
+      const optimistic = allMediaRef.current.map((m) =>
+        m.id === item.id ? { ...m, is_favorite: nextFav } : m,
       );
-    }
-  }, []);
+      commitMedia(optimistic, false);
+      try {
+        const updated = await clientRef.current.updateMedia(item.id, { is_favorite: nextFav });
+        const committed = allMediaRef.current.map((m) => (m.id === item.id ? updated : m));
+        commitMedia(committed);
+      } catch {
+        const reverted = allMediaRef.current.map((m) =>
+          m.id === item.id ? { ...m, is_favorite: item.is_favorite } : m,
+        );
+        commitMedia(reverted, false);
+      }
+    },
+    [commitMedia],
+  );
 
-  const batchFavorite = useCallback(async (ids: string[], favorite: boolean) => {
-    if (ids.length === 0) return;
-    const idSet = new Set(ids);
-    setAllMedia((prev) =>
-      prev.map((m) => (idSet.has(m.id) ? { ...m, is_favorite: favorite } : m)),
-    );
-    await clientRef.current.batchUpdateMedia(ids, { is_favorite: favorite });
-    await setCachedMedia(allMediaRef.current);
-  }, []);
+  const batchFavorite = useCallback(
+    async (ids: string[], favorite: boolean) => {
+      if (ids.length === 0) return;
+      const idSet = new Set(ids);
+      const previous = allMediaRef.current;
+      const next = previous.map((m) =>
+        idSet.has(m.id) ? { ...m, is_favorite: favorite } : m,
+      );
+      commitMedia(next, false);
+      try {
+        await clientRef.current.batchUpdateMedia(ids, { is_favorite: favorite });
+        await setCachedMedia(next);
+      } catch (err) {
+        commitMedia(previous, false);
+        throw err;
+      }
+    },
+    [commitMedia],
+  );
 
-  const batchTrash = useCallback(async (ids: string[], trashed: boolean) => {
-    if (ids.length === 0) return;
-    const idSet = new Set(ids);
-    setAllMedia((prev) =>
-      prev.map((m) => (idSet.has(m.id) ? { ...m, is_trashed: trashed } : m)),
-    );
-    await clientRef.current.batchUpdateMedia(ids, { is_trashed: trashed });
-    await setCachedMedia(allMediaRef.current);
-  }, []);
+  const batchTrash = useCallback(
+    async (ids: string[], trashed: boolean) => {
+      if (ids.length === 0) return;
+      const idSet = new Set(ids);
+      const previous = allMediaRef.current;
+      const next = previous.map((m) =>
+        idSet.has(m.id) ? { ...m, is_trashed: trashed } : m,
+      );
+      commitMedia(next, false);
+      try {
+        await clientRef.current.batchUpdateMedia(ids, { is_trashed: trashed });
+        await setCachedMedia(next);
+      } catch (err) {
+        commitMedia(previous, false);
+        throw err;
+      }
+    },
+    [commitMedia],
+  );
 
-  const deleteMediaPermanently = useCallback(async (id: string) => {
-    await clientRef.current.deleteMedia(id);
-    setAllMedia((prev) => {
-      const next = prev.filter((m) => m.id !== id);
-      setCachedMedia(next);
-      return next;
-    });
-  }, []);
+  const deleteMediaPermanently = useCallback(
+    async (id: string) => {
+      await clientRef.current.deleteMedia(id);
+      const next = allMediaRef.current.filter((m) => m.id !== id);
+      commitMedia(next, false);
+      await setCachedMedia(next);
+    },
+    [commitMedia],
+  );
 
   const emptyTrash = useCallback(async () => {
     const res = await clientRef.current.emptyTrash();
-    setAllMedia((prev) => {
-      const next = prev.filter((m) => !m.is_trashed);
-      setCachedMedia(next);
-      return next;
-    });
+    const next = allMediaRef.current.filter((m) => !m.is_trashed);
+    commitMedia(next, false);
+    await setCachedMedia(next);
     return res.deleted_count;
-  }, []);
+  }, [commitMedia]);
 
-  const updateCaption = useCallback(async (id: string, caption: string) => {
-    try {
-      const updated = await clientRef.current.updateMedia(id, { caption });
-      setAllMedia((prev) => prev.map((m) => (m.id === id ? updated : m)));
-      return updated;
-    } catch {
-      return null;
-    }
-  }, []);
+  const updateCaption = useCallback(
+    async (id: string, caption: string) => {
+      try {
+        const updated = await clientRef.current.updateMedia(id, { caption });
+        const next = allMediaRef.current.map((m) => (m.id === id ? updated : m));
+        commitMedia(next);
+        return updated;
+      } catch {
+        return null;
+      }
+    },
+    [commitMedia],
+  );
 
   const createAlbum = useCallback(async (name: string, description?: string) => {
     const created = await clientRef.current.createAlbum(name, description);
@@ -486,15 +619,12 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
     setAlbums((prev) => prev.filter((a) => a.id !== id));
   }, []);
 
-  const addItemsToAlbum = useCallback(
-    async (albumId: string, mediaIds: string[]) => {
-      const res = await clientRef.current.addAlbumItems(albumId, mediaIds);
-      const refreshed = await clientRef.current.listAlbums();
-      setAlbums(refreshed);
-      return res.added;
-    },
-    [],
-  );
+  const addItemsToAlbum = useCallback(async (albumId: string, mediaIds: string[]) => {
+    const res = await clientRef.current.addAlbumItems(albumId, mediaIds);
+    const refreshed = await clientRef.current.listAlbums();
+    setAlbums(refreshed);
+    return res.added;
+  }, []);
 
   const removeItemFromAlbum = useCallback(async (albumId: string, mediaId: string) => {
     await clientRef.current.removeAlbumItem(albumId, mediaId);
@@ -553,14 +683,24 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
         );
         newItems.push(item);
         uploaded += 1;
-      } catch {
+      } catch (err) {
+        if (err instanceof ApiError && err.status === 401) {
+          setUploadStatus({
+            active: false,
+            completed: i,
+            total: assets.length,
+            currentFraction: 0,
+          });
+          await signOut();
+          throw new Error('Session expired. Please sign in again.');
+        }
         failed += 1;
       }
     }
 
     if (newItems.length > 0) {
       const next = mergeDeltaMedia(allMediaRef.current, newItems, []);
-      setAllMedia(next);
+      commitMedia(next, false);
       await setCachedMedia(next);
     }
 
@@ -572,45 +712,48 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
     });
 
     return { uploaded, failed };
-  }, []);
+  }, [commitMedia, signOut]);
 
   const updateBackupSettings = useCallback(async (patch: Partial<BackupSettings>) => {
-    setBackupSettingsState((prev) => {
-      const next = { ...prev, ...patch };
-      setBackupSettings(next);
-      if (patch.enabled !== undefined) {
-        syncBackgroundBackupRegistration(next.enabled);
-      }
-      return next;
-    });
+    const next = { ...backupSettingsRef.current, ...patch };
+    backupSettingsRef.current = next;
+    setBackupSettingsState(next);
+    await setBackupSettings(next);
+    if (patch.enabled !== undefined) {
+      await syncBackgroundBackupRegistration(next.enabled);
+    }
   }, []);
 
-  const triggerBackup = useCallback(async (forceManual = true) => {
-    const res = await runBackupCycle({
-      forceManual,
-      onProgress: setBackupProgress,
-      onItemUploaded: (item) => {
-        setAllMedia((prev) => {
-          const next = mergeDeltaMedia(prev, [item], []);
-          setCachedMedia(next);
-          return next;
-        });
-      },
-    });
-    const latest = await getBackupSettings();
-    setBackupSettingsState(latest);
-    return res;
-  }, []);
+  const triggerBackup = useCallback(
+    async (forceManual = true) => {
+      const res = await runBackupCycle({
+        forceManual,
+        onProgress: setBackupProgress,
+        onItemUploaded: (item) => {
+          const next = mergeDeltaMedia(allMediaRef.current, [item], []);
+          commitMedia(next);
+        },
+      });
+      const latest = await getBackupSettings();
+      backupSettingsRef.current = latest;
+      setBackupSettingsState(latest);
+      return res;
+    },
+    [commitMedia],
+  );
 
-  const value = useMemo<AppContextValue>(
+  const themeValue = useMemo<ThemeContextValue>(
+    () => ({ colors, themePref, setThemePref }),
+    [colors, themePref, setThemePref],
+  );
+
+  const authValue = useMemo<AppAuthContextValue>(
+    () => ({ ready, serverUrl: serverUrlState, user, client: clientRef.current }),
+    [ready, serverUrlState, user],
+  );
+
+  const libraryValue = useMemo<LibraryContextValue>(
     () => ({
-      ready,
-      serverUrl: serverUrlState,
-      user,
-      client: clientRef.current,
-      colors,
-      themePref,
-      setThemePref,
       gridColumns,
       setGridColumns,
       allMedia,
@@ -620,13 +763,36 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
       trashedMedia,
       buckets,
       albums,
+    }),
+    [
+      gridColumns,
+      setGridColumns,
+      allMedia,
+      activeMedia,
+      favoriteMedia,
+      videoMedia,
+      trashedMedia,
+      buckets,
+      albums,
+    ],
+  );
+
+  const transferValue = useMemo<TransferStatusContextValue>(
+    () => ({
       systemSpecs,
       syncing,
       syncError,
       uploadStatus,
       backupSettings,
       backupProgress,
+    }),
+    [systemSpecs, syncing, syncError, uploadStatus, backupSettings, backupProgress],
+  );
+
+  const actionsValue = useMemo<AppActionsContextValue>(
+    () => ({
       connectAndSignIn,
+      updateServerUrl,
       signOut,
       refreshLibrary,
       refreshSpecs,
@@ -646,28 +812,8 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
       triggerBackup,
     }),
     [
-      ready,
-      serverUrlState,
-      user,
-      colors,
-      themePref,
-      setThemePref,
-      gridColumns,
-      setGridColumns,
-      allMedia,
-      activeMedia,
-      favoriteMedia,
-      videoMedia,
-      trashedMedia,
-      buckets,
-      albums,
-      systemSpecs,
-      syncing,
-      syncError,
-      uploadStatus,
-      backupSettings,
-      backupProgress,
       connectAndSignIn,
+      updateServerUrl,
       signOut,
       refreshLibrary,
       refreshSpecs,
@@ -688,13 +834,59 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
     ],
   );
 
-  return <AppContext.Provider value={value}>{children}</AppContext.Provider>;
+  return (
+    <ThemeContext.Provider value={themeValue}>
+      <AppAuthContext.Provider value={authValue}>
+        <AppActionsContext.Provider value={actionsValue}>
+          <LibraryContext.Provider value={libraryValue}>
+            <TransferStatusContext.Provider value={transferValue}>
+              {children}
+            </TransferStatusContext.Provider>
+          </LibraryContext.Provider>
+        </AppActionsContext.Provider>
+      </AppAuthContext.Provider>
+    </ThemeContext.Provider>
+  );
 };
 
-export function useApp(): AppContextValue {
-  const ctx = useContext(AppContext);
+function requireContext<T>(ctx: T | null, name: string): T {
   if (!ctx) {
-    throw new Error('useApp must be used inside AppProvider');
+    throw new Error(`${name} must be used inside AppProvider`);
   }
   return ctx;
+}
+
+export function useTheme(): ThemeContextValue {
+  return requireContext(useContext(ThemeContext), 'useTheme');
+}
+
+export function useAppAuth(): AppAuthContextValue {
+  return requireContext(useContext(AppAuthContext), 'useAppAuth');
+}
+
+export function useLibrary(): LibraryContextValue {
+  return requireContext(useContext(LibraryContext), 'useLibrary');
+}
+
+export function useTransferStatus(): TransferStatusContextValue {
+  return requireContext(useContext(TransferStatusContext), 'useTransferStatus');
+}
+
+export function useAppActions(): AppActionsContextValue {
+  return requireContext(useContext(AppActionsContext), 'useAppActions');
+}
+
+export function useApp() {
+  const theme = useTheme();
+  const auth = useAppAuth();
+  const library = useLibrary();
+  const status = useTransferStatus();
+  const actions = useAppActions();
+  return {
+    ...theme,
+    ...auth,
+    ...library,
+    ...status,
+    ...actions,
+  };
 }

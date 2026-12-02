@@ -1,10 +1,16 @@
 import { MaterialIcons } from '@expo/vector-icons';
-import React from 'react';
+import React, { useCallback } from 'react';
 import { ActivityIndicator, Alert, Pressable, StyleSheet, Text, View } from 'react-native';
 import { useSafeAreaInsets } from 'react-native-safe-area-context';
 import { LuminaLogo } from '../components/LuminaLogo';
 import { MediaTimelineGrid } from '../components/MediaTimelineGrid';
-import { useApp } from '../context/AppContext';
+import {
+  useAppActions,
+  useAppAuth,
+  useLibrary,
+  useTheme,
+  useTransferStatus,
+} from '../context/AppContext';
 import type { GridDensity } from '../types/media';
 
 interface PhotosScreenProps {
@@ -14,29 +20,20 @@ interface PhotosScreenProps {
 const DENSITIES: GridDensity[] = [2, 3, 4, 5];
 
 export const PhotosScreen: React.FC<PhotosScreenProps> = ({ onOpenSettings }) => {
-  const {
-    colors,
-    user,
-    activeMedia,
-    syncing,
-    syncError,
-    refreshLibrary,
-    gridColumns,
-    setGridColumns,
-    uploadStatus,
-    pickAndUploadMedia,
-    backupSettings,
-    backupProgress,
-  } = useApp();
+  const { colors } = useTheme();
+  const { user } = useAppAuth();
+  const { activeMedia, gridColumns, setGridColumns } = useLibrary();
+  const { syncing, syncError, uploadStatus, backupSettings, backupProgress } = useTransferStatus();
+  const { refreshLibrary, pickAndUploadMedia } = useAppActions();
   const insets = useSafeAreaInsets();
 
-  const cycleDensity = () => {
+  const cycleDensity = useCallback(() => {
     const idx = DENSITIES.indexOf(gridColumns);
     const next = DENSITIES[(idx + 1) % DENSITIES.length];
     setGridColumns(next);
-  };
+  }, [gridColumns, setGridColumns]);
 
-  const handleUpload = async () => {
+  const handleUpload = useCallback(async () => {
     try {
       const res = await pickAndUploadMedia();
       if (res.failed > 0) {
@@ -48,7 +45,9 @@ export const PhotosScreen: React.FC<PhotosScreenProps> = ({ onOpenSettings }) =>
     } catch (err) {
       Alert.alert('Upload error', err instanceof Error ? err.message : 'Unable to upload');
     }
-  };
+  }, [pickAndUploadMedia]);
+
+  const handleRefresh = useCallback(() => refreshLibrary(false), [refreshLibrary]);
 
   const initials = (user?.display_name || user?.username || 'L')
     .slice(0, 1)
@@ -154,7 +153,7 @@ export const PhotosScreen: React.FC<PhotosScreenProps> = ({ onOpenSettings }) =>
         emptyIcon="photo-library"
         emptyTitle="Your library is empty"
         emptySubtitle="Tap the upload icon above or turn on Auto-Backup in Settings to sync your camera roll."
-        onRefresh={() => refreshLibrary(false)}
+        onRefresh={handleRefresh}
         refreshing={syncing && activeMedia.length > 0}
       />
     </View>
@@ -195,6 +194,7 @@ const styles = StyleSheet.create({
     paddingHorizontal: 10,
     paddingVertical: 6,
     borderRadius: 16,
+    borderCurve: 'continuous',
   },
   pillText: {
     fontSize: 12,
