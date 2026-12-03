@@ -1,0 +1,40 @@
+name: Build Android APK
+
+on:
+  push:
+    branches: ['main', 'master', 'feat/mobile-app']
+    paths:
+      - 'mobile/**'
+  pull_request:
+    branches: ['main', 'master']
+    paths:
+      - 'mobile/**'
+  workflow_dispatch:
+    inputs:
+      profile:
+        type: choice
+        description: EAS build profile
+        default: production
+        options:
+          - production
+          - preview
+          - development
+
+jobs:
+  typecheck_and_test:
+    name: Typecheck and test
+    steps:
+      - uses: eas/checkout
+      - uses: eas/install_node_modules
+      - name: Typecheck
+        run: npm run typecheck
+      - name: Run tests
+        run: npm test
+
+  build_android_apk:
+    name: Build Android APK
+    needs: [typecheck_and_test]
+    type: build
+    params:
+      platform: android
+      profile: ${{ inputs.profile || 'production' }}

@@ -1,0 +1,54 @@
+name: Build Android APK
+
+on:
+  push:
+    branches: [main, master, feat/mobile-app]
+    paths:
+      - "mobile/**"
+      - ".github/workflows/android-apk.yml"
+  pull_request:
+    branches: [main, master]
+    paths:
+      - "mobile/**"
+      - ".github/workflows/android-apk.yml"
+  workflow_dispatch:
+    inputs:
+      build_type:
+        description: "EAS Android APK profile"
+        required: true
+        default: "production"
+        type: choice
+        options:
+          - production
+          - preview
+          - development
+
+jobs:
+  eas-workflow:
+    name: Run EAS Workflow (${{ inputs.build_type || 'production' }})
+    runs-on: ubuntu-latest
+    defaults:
+      run:
+        working-directory: mobile
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v6
+
+      - name: Setup Node.js
+        uses: actions/setup-node@v7
+        with:
+          node-version: "22"
+
+      - name: Setup Expo and EAS
+        uses: expo/expo-github-action@v8
+        with:
+          eas-version: latest
+          token: ${{ secrets.EXPO_TOKEN }}
+
+      - name: Run EAS Android APK workflow
+        run: |
+          eas workflow:run .eas/workflows/build-apk.yml \
+            --input profile=${{ inputs.build_type || 'production' }} \
+            --non-interactive \
+            --wait

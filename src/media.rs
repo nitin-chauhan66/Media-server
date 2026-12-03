@@ -16,6 +16,31 @@ use tracing::{debug, info, warn};
 use uuid::Uuid;
 use walkdir::WalkDir;
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ThumbSize {
+    Sm,
+    Md,
+    Lg,
+}
+
+impl ThumbSize {
+    pub fn parse(s: Option<&str>) -> Self {
+        match s.map(|v| v.trim().to_ascii_lowercase()).as_deref() {
+            Some("sm") | Some("small") => ThumbSize::Sm,
+            Some("lg") | Some("large") | Some("preview") => ThumbSize::Lg,
+            _ => ThumbSize::Md,
+        }
+    }
+
+    pub fn as_str(&self) -> &'static str {
+        match self {
+            ThumbSize::Sm => "sm",
+            ThumbSize::Md => "md",
+            ThumbSize::Lg => "lg",
+        }
+    }
+}
+
 #[derive(Clone)]
 pub struct MediaEngine {
     pub db: Database,
@@ -68,8 +93,110 @@ impl MediaEngine {
     }
 
     pub fn thumb_path(&self, sha256: &str) -> PathBuf {
+        self.thumb_path_for_size(sha256, ThumbSize::Md)
+    }
+
+    pub fn thumb_path_for_size(&self, sha256: &str, size: ThumbSize) -> PathBuf {
         let prefix = &sha256[..2.min(sha256.len())];
-        self.thumb_dir.join(prefix).join(format!("{}.jpg", sha256))
+        let filename = match size {
+            ThumbSize::Md => format!("{}.jpg", sha256),
+            ThumbSize::Sm => format!("{}_sm.jpg", sha256),
+            ThumbSize::Lg => format!("{}_lg.jpg", sha256),
+        };
+        self.thumb_dir.join(prefix).join(filename)
+    }
+
+    pub async fn remove_all_thumbs(&self, sha256: &str) {
+        for size in [ThumbSize::Sm, ThumbSize::Md, ThumbSize::Lg] {
+            let _ = tokio::fs::remove_file(self.thumb_path_for_size(sha256, size)).await;
+        }
+    }
+
+    pub async fn ensure_thumbnail_size(
+        &self,
+        item: &MediaItem,
+        size: ThumbSize,
+    ) -> Result<Option<PathBuf>> {
+        if !item.has_thumb {
+            return Ok(None);
+        }
+        let target_path = self.thumb_path_for_size(&item.sha256, size);
+        if tokio::fs::try_exists(&target_path).await.unwrap_or(false) {
+            return Ok(Some(target_path));
+        }
+
+        let md_path = self.thumb_path_for_size(&item.sha256, ThumbSize::Md);
+        if size == ThumbSize::Md {
+            return Ok(if tokio::fs::try_exists(&md_path).await.unwrap_or(false) {
+                Some(md_path)
+            } else {
+                None
+            });
+        }
+
+        let _permit = self.thumb_semaphore.acquire().await?;
+        if tokio::fs::try_exists(&target_path).await.unwrap_or(false) {
+            return Ok(Some(target_path));
+        }
+
+        let orig_path = self.original_path(&item.relative_path);
+        let quality = self.thumb_jpeg_quality;
+        let ffmpeg_available = self.ffmpeg_available;
+        let kind = item.kind;
+
+        let target_for_task = target_path.clone();
+        let generated = tokio::task::spawn_blocking(move || -> bool {
+            match size {
+                ThumbSize::Sm => {
+                    // Fast path: downscale already-oriented md thumbnail if available
+                    if md_path.exists() {
+                        return generate_photo_thumbnail(&md_path, &target_for_task, 180, quality.min(80), 1).is_ok();
+                    }
+                    if kind == MediaKind::Photo && orig_path.exists() {
+                        let exif_meta = read_exif(&orig_path);
+                        return generate_photo_thumbnail(
+                            &orig_path,
+                            &target_for_task,
+                            180,
+                            quality.min(80),
+                            exif_meta.orientation,
+                        )
+                        .is_ok();
+                    }
+                    false
+                }
+                ThumbSize::Lg => {
+                    if kind == MediaKind::Photo && orig_path.exists() {
+                        let exif_meta = read_exif(&orig_path);
+                        return generate_photo_thumbnail(
+                            &orig_path,
+                            &target_for_task,
+                            1200,
+                            quality.max(85),
+                            exif_meta.orientation,
+                        )
+                        .is_ok();
+                    }
+                    if kind == MediaKind::Video && ffmpeg_available && orig_path.exists() {
+                        return generate_video_thumbnail(&orig_path, &target_for_task, 1200);
+                    }
+                    false
+                }
+                ThumbSize::Md => md_path.exists(),
+            }
+        })
+        .await?;
+
+        if generated && tokio::fs::try_exists(&target_path).await.unwrap_or(false) {
+            Ok(Some(target_path))
+        } else if tokio::fs::try_exists(&self.thumb_path(&item.sha256))
+            .await
+            .unwrap_or(false)
+        {
+            Ok(Some(self.thumb_path(&item.sha256)))
+        } else {
+            Ok(None)
+        }
     }
 
     pub fn original_path(&self, relative_path: &str) -> PathBuf {
@@ -281,7 +408,8 @@ impl MediaEngine {
                 height,
                 duration_secs,
                 taken_at,
-                created_at,
+                created_at: created_at.clone(),
+                updated_at: created_at,
                 camera_make: exif_meta.camera_make,
                 camera_model: exif_meta.camera_model,
                 lens: exif_meta.lens,

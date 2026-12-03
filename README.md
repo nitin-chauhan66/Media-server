@@ -221,15 +221,18 @@ sudo systemctl enable --now lumina-media
 | `GET, POST /api/auth/users` | Admin | List or create user accounts |
 | `GET /api/system/specs` | Required | Hardware profile, runtime tuning, library stats, paths |
 | `GET /api/media` | Required | Paginated timeline (`limit`, `offset`, `kind`, `q`, `favorite`, `trashed`, `album_id`) |
+| `GET /api/media/sync` | Required | Incremental delta sync (`updated_after`, `limit`, `offset`, `trashed`) returning changed items & `deleted_ids` |
+| `GET /api/media/buckets` | Required | Date bucket counts for scrubbable timeline scrollbar |
+| `POST /api/media/check-hashes` | Required | Pre-upload SHA-256 deduplication check (`hashes[]`) |
 | `POST /api/media/upload` | Required | Streaming multipart upload |
 | `POST /api/media/batch` | Required | Batch favorite/trash updates for multiple media IDs |
 | `POST /api/media/trash/empty` | Required | Permanently delete all trashed items accessible to user |
 | `POST /api/media/scan` | Admin | Trigger background scan of `media_dir` |
 | `GET, PATCH, DELETE /api/media/:id` | Required | Fetch metadata, favorite/trash/caption, or permanently delete |
 | `GET /api/media/:id/file` | Required | Original file stream with `Accept-Ranges` / `206 Partial Content` |
-| `GET /api/media/:id/thumb` | Required | Cached JPEG thumbnail |
+| `GET /api/media/:id/thumb` | Required | Cached JPEG thumbnail (`?size=sm\|md\|lg`) with `ETag` / `304 Not Modified` |
 | `GET, POST /api/albums` | Required | List or create albums |
-| `DELETE /api/albums/:id` | Required | Delete album |
+| `PATCH, DELETE /api/albums/:id` | Required | Update album metadata/cover or delete album |
 | `POST /api/albums/:id/items` | Required | Add media IDs to album |
 | `DELETE /api/albums/:id/items/:media_id` | Required | Remove item from album |
 

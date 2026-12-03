@@ -38,6 +38,8 @@ pub struct MediaItem {
     pub duration_secs: Option<f64>,
     pub taken_at: String,
     pub created_at: String,
+    #[serde(default)]
+    pub updated_at: String,
     pub camera_make: Option<String>,
     pub camera_model: Option<String>,
     pub lens: Option<String>,
@@ -107,6 +109,51 @@ pub struct CreateAlbumRequest {
 #[derive(Debug, Deserialize)]
 pub struct AlbumItemsRequest {
     pub media_ids: Vec<String>,
+}
+
+#[derive(Debug, Deserialize)]
+pub struct UpdateAlbumRequest {
+    pub name: Option<String>,
+    pub description: Option<String>,
+    pub cover_media_id: Option<String>,
+}
+
+#[derive(Debug, Deserialize)]
+pub struct ThumbSizeQuery {
+    pub size: Option<String>,
+}
+
+#[derive(Debug, Deserialize)]
+pub struct CheckHashesRequest {
+    pub hashes: Vec<String>,
+}
+
+#[derive(Debug, Serialize)]
+pub struct CheckHashesResponse {
+    pub existing: Vec<String>,
+}
+
+#[derive(Debug, Serialize)]
+pub struct TimelineBucket {
+    pub date: String,
+    pub count: i64,
+}
+
+#[derive(Debug, Deserialize)]
+pub struct MediaSyncQuery {
+    pub updated_after: Option<String>,
+    pub limit: Option<i64>,
+    pub offset: Option<i64>,
+    pub trashed: Option<bool>,
+}
+
+#[derive(Debug, Serialize)]
+pub struct MediaSyncResponse {
+    pub items: Vec<MediaItem>,
+    pub deleted_ids: Vec<String>,
+    pub server_time: String,
+    pub total: i64,
+    pub has_more: bool,
 }
 
 #[derive(Debug, Clone, Serialize)]
