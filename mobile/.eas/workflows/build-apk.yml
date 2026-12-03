@@ -14,11 +14,11 @@ on:
       profile:
         type: choice
         description: EAS build profile
-        default: preview
+        default: production
         options:
+          - production
           - preview
           - debug
-          - production
 
 jobs:
   typecheck_and_test:
@@ -37,4 +37,4 @@ jobs:
     type: build
     params:
       platform: android
-      profile: ${{ inputs.profile || 'preview' }}
+      profile: ${{ inputs.profile || 'production' }}

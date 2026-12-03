@@ -16,16 +16,16 @@ on:
       build_type:
         description: "EAS Android APK profile"
         required: true
-        default: "preview"
+        default: "production"
         type: choice
         options:
+          - production
           - preview
           - debug
-          - production
 
 jobs:
   eas-workflow:
-    name: Run EAS Workflow (${{ inputs.build_type || 'preview' }})
+    name: Run EAS Workflow (${{ inputs.build_type || 'production' }})
     runs-on: ubuntu-latest
     defaults:
       run:
@@ -49,6 +49,6 @@ jobs:
       - name: Run EAS Android APK workflow
         run: |
           eas workflow:run .eas/workflows/build-apk.yml \
-            --input profile=${{ inputs.build_type || 'preview' }} \
+            --input profile=${{ inputs.build_type || 'production' }} \
             --non-interactive \
             --wait
