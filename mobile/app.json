@@ -1,7 +1,7 @@
 {
   "expo": {
     "name": "Lumina Photos",
-    "slug": "lumina-photos",
+    "slug": "media-server",
     "scheme": "lumina",
     "version": "1.0.0",
     "orientation": "default",
