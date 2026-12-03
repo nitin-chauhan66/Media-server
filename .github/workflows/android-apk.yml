@@ -53,28 +53,33 @@ jobs:
       - name: Typecheck mobile app
         run: npm run typecheck
 
-      - name: Generate native Android project
-        env:
-          CI: "1"
-        run: npx expo prebuild --platform android --no-install --clean
+      - name: Run mobile tests
+        run: npm test
 
-      - name: Setup Gradle
-        uses: gradle/actions/setup-gradle@v6
+      - name: Setup Expo and EAS
+        uses: expo/expo-github-action@v8
+        with:
+          eas-version: latest
+          token: ${{ secrets.EXPO_TOKEN }}
 
-      - name: Build Android APK
-        working-directory: mobile/android
+      - name: Build Android APK with EAS (local)
         run: |
-          chmod +x gradlew
           if [ "${{ inputs.build_type || 'release' }}" = "debug" ]; then
-            ./gradlew assembleDebug --no-daemon
+            PROFILE="debug"
           else
-            ./gradlew assembleRelease --no-daemon
+            PROFILE="preview"
           fi
+          eas build \
+            --platform android \
+            --profile "$PROFILE" \
+            --local \
+            --non-interactive \
+            --output "./lumina-photos-${{ inputs.build_type || 'release' }}.apk"
 
       - name: Upload APK artifact
         uses: actions/upload-artifact@v7
         with:
           name: lumina-photos-${{ inputs.build_type || 'release' }}-apk
-          path: mobile/android/app/build/outputs/apk/${{ inputs.build_type || 'release' }}/*.apk
+          path: mobile/lumina-photos-${{ inputs.build_type || 'release' }}.apk
           if-no-files-found: error
           retention-days: 14
