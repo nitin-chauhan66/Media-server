@@ -39,3 +39,7 @@ npx expo start
 
 - Scan the QR code with **Expo Go** on Android/iOS, or build a native development client with `npx expo run:android` / `npx expo run:ios` (recommended for background task testing and full `expo-media-library` access).
 - When connecting to a self-hosted server on your LAN (e.g. `http://192.168.1.50:8181`), ensure your phone and server are on the same network/VPN and `server.host` in `config.yaml` is bound to `0.0.0.0` (or your LAN IP).
+
+## GitHub Actions Android Builds
+
+`.github/workflows/android-apk.yml` builds Android APKs on GitHub-hosted runners with `eas build --local`; it does not use EAS Workflows. Add an `EXPO_TOKEN` repository Actions secret with access to this EAS project and its Android signing credentials. Pull requests use the preview profile, pushes to configured branches use production, and manual runs can select any profile. The APK is uploaded as a workflow artifact.
