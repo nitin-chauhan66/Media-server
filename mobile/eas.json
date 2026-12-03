@@ -4,7 +4,7 @@
     "appVersionSource": "remote"
   },
   "build": {
-    "debug": {
+    "development": {
       "distribution": "internal",
       "android": {
         "buildType": "apk",
