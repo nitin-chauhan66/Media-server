@@ -16,15 +16,16 @@ on:
       build_type:
         description: "Android APK build type"
         required: true
-        default: "release"
+        default: "development"
         type: choice
         options:
-          - release
+          - development
           - debug
+          - release
 
 jobs:
   build-apk:
-    name: Build Android APK (${{ inputs.build_type || 'release' }})
+    name: Build Android APK (${{ inputs.build_type || 'development' }})
     runs-on: ubuntu-latest
     defaults:
       run:
@@ -64,22 +65,25 @@ jobs:
 
       - name: Build Android APK with EAS (local)
         run: |
-          if [ "${{ inputs.build_type || 'release' }}" = "debug" ]; then
+          BUILD_TYPE="${{ inputs.build_type || 'development' }}"
+          if [ "$BUILD_TYPE" = "release" ]; then
+            PROFILE="preview"
+          elif [ "$BUILD_TYPE" = "debug" ]; then
             PROFILE="debug"
           else
-            PROFILE="preview"
+            PROFILE="development"
           fi
           eas build \
             --platform android \
             --profile "$PROFILE" \
             --local \
             --non-interactive \
-            --output "./lumina-photos-${{ inputs.build_type || 'release' }}.apk"
+            --output "./lumina-photos-${BUILD_TYPE}.apk"
 
       - name: Upload APK artifact
         uses: actions/upload-artifact@v7
         with:
-          name: lumina-photos-${{ inputs.build_type || 'release' }}-apk
-          path: mobile/lumina-photos-${{ inputs.build_type || 'release' }}.apk
+          name: lumina-photos-${{ inputs.build_type || 'development' }}-apk
+          path: mobile/lumina-photos-${{ inputs.build_type || 'development' }}.apk
           if-no-files-found: error
           retention-days: 14
