@@ -1,6 +1,5 @@
 import { MaterialIcons } from '@expo/vector-icons';
 import { FlashList } from '@shopify/flash-list';
-import { useEvent } from 'expo';
 import { Image } from 'expo-image';
 import {
   Album,
@@ -12,14 +11,13 @@ import {
   getPermissionsAsync,
   requestPermissionsAsync,
 } from 'expo-media-library';
-import { useVideoPlayer, VideoView, type VideoThumbnail } from 'expo-video';
+import { useVideoPlayer, VideoView } from 'expo-video';
 import React, { useCallback, useEffect, useRef, useState } from 'react';
 import {
   AppState,
   ActivityIndicator,
   Linking,
   Modal,
-  Platform,
   Pressable,
   ScrollView,
   StyleSheet,
@@ -105,7 +103,9 @@ const DeviceMediaTile = React.memo<DeviceMediaTileProps>(function DeviceMediaTil
     >
       {uri ? (
         isVideo ? (
-          <VideoTilePreview uri={uri} assetId={asset.id} size={size} colors={colors} />
+          <View style={[styles.tileFallback, { backgroundColor: colors.surfaceContainer }]}>
+            <MaterialIcons name="videocam" size={24} color={colors.onSurfaceVariant} />
+          </View>
         ) : (
           <Image
             source={{ uri }}
@@ -144,47 +144,6 @@ const DeviceMediaTile = React.memo<DeviceMediaTileProps>(function DeviceMediaTil
         </View>
       </View>
     </Pressable>
-  );
-});
-
-const VideoTilePreview = React.memo<{
-  uri: string;
-  assetId: string;
-  size: number;
-  colors: LuminaColors;
-}>(function VideoTilePreview({ uri, assetId, size, colors }) {
-  const player = useVideoPlayer(uri);
-  const { status } = useEvent(player, 'statusChange', { status: player.status });
-  const [thumbnail, setThumbnail] = useState<VideoThumbnail | null>(null);
-
-  useEffect(() => {
-    if (status !== 'readyToPlay' || Platform.OS === 'web') return;
-    let active = true;
-    player
-      .generateThumbnailsAsync(0.1, { maxWidth: size, maxHeight: size })
-      .then((thumbnails) => {
-        if (active) setThumbnail(thumbnails[0] ?? null);
-      })
-      .catch(() => {
-        if (active) setThumbnail(null);
-      });
-    return () => {
-      active = false;
-    };
-  }, [player, size, status]);
-
-  return thumbnail ? (
-    <Image
-      source={thumbnail}
-      style={styles.tileImage}
-      contentFit="cover"
-      cachePolicy="memory-disk"
-      recyclingKey={assetId}
-    />
-  ) : (
-    <View style={[styles.tileFallback, { backgroundColor: colors.surfaceContainer }]}>
-      <MaterialIcons name="videocam" size={24} color={colors.onSurfaceVariant} />
-    </View>
   );
 });
 
