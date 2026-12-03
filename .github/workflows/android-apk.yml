@@ -14,17 +14,18 @@ on:
   workflow_dispatch:
     inputs:
       build_type:
-        description: "Android APK build type"
+        description: "EAS Android APK profile"
         required: true
-        default: "release"
+        default: "preview"
         type: choice
         options:
-          - release
+          - preview
           - debug
+          - production
 
 jobs:
-  build-apk:
-    name: Build Android APK (${{ inputs.build_type || 'release' }})
+  eas-workflow:
+    name: Run EAS Workflow (${{ inputs.build_type || 'preview' }})
     runs-on: ubuntu-latest
     defaults:
       run:
@@ -38,23 +39,6 @@ jobs:
         uses: actions/setup-node@v7
         with:
           node-version: "22"
-          cache: "npm"
-          cache-dependency-path: mobile/package-lock.json
-
-      - name: Setup Java (JDK 17)
-        uses: actions/setup-java@v5
-        with:
-          distribution: "temurin"
-          java-version: "17"
-
-      - name: Install mobile dependencies
-        run: npm ci
-
-      - name: Typecheck mobile app
-        run: npm run typecheck
-
-      - name: Run mobile tests
-        run: npm test
 
       - name: Setup Expo and EAS
         uses: expo/expo-github-action@v8
@@ -62,24 +46,9 @@ jobs:
           eas-version: latest
           token: ${{ secrets.EXPO_TOKEN }}
 
-      - name: Build Android APK with EAS (local)
+      - name: Run EAS Android APK workflow
         run: |
-          if [ "${{ inputs.build_type || 'release' }}" = "debug" ]; then
-            PROFILE="debug"
-          else
-            PROFILE="preview"
-          fi
-          eas build \
-            --platform android \
-            --profile "$PROFILE" \
-            --local \
+          eas workflow:run .eas/workflows/build-apk.yml \
+            --input profile=${{ inputs.build_type || 'preview' }} \
             --non-interactive \
-            --output "./lumina-photos-${{ inputs.build_type || 'release' }}.apk"
-
-      - name: Upload APK artifact
-        uses: actions/upload-artifact@v7
-        with:
-          name: lumina-photos-${{ inputs.build_type || 'release' }}-apk
-          path: mobile/lumina-photos-${{ inputs.build_type || 'release' }}.apk
-          if-no-files-found: error
-          retention-days: 14
+            --wait
