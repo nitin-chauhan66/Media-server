@@ -328,17 +328,21 @@ async function runBackupCycleInternal(options: BackupRunOptions = {}): Promise<B
 }
 
 // Register background task at module top-level
-if (!TaskManager.isTaskDefined(LUMINA_BACKUP_TASK)) {
-  TaskManager.defineTask(LUMINA_BACKUP_TASK, async () => {
-    try {
-      const res = await runBackupCycle({ forceManual: false });
-      return res.phase === 'error'
-        ? BackgroundTask.BackgroundTaskResult.Failed
-        : BackgroundTask.BackgroundTaskResult.Success;
-    } catch {
-      return BackgroundTask.BackgroundTaskResult.Failed;
-    }
-  });
+try {
+  if (!TaskManager.isTaskDefined(LUMINA_BACKUP_TASK)) {
+    TaskManager.defineTask(LUMINA_BACKUP_TASK, async () => {
+      try {
+        const res = await runBackupCycle({ forceManual: false });
+        return res.phase === 'error'
+          ? BackgroundTask.BackgroundTaskResult.Failed
+          : BackgroundTask.BackgroundTaskResult.Success;
+      } catch {
+        return BackgroundTask.BackgroundTaskResult.Failed;
+      }
+    });
+  }
+} catch {
+  // Ignore if TaskManager is unavailable in the current runtime
 }
 
 export async function syncBackgroundBackupRegistration(enabled: boolean): Promise<void> {

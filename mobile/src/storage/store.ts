@@ -39,7 +39,11 @@ export async function getAuthToken(): Promise<string | null> {
   if (Platform.OS === 'web') {
     return AsyncStorage.getItem(SECURE_TOKEN_KEY);
   }
-  return SecureStore.getItemAsync(SECURE_TOKEN_KEY);
+  try {
+    return await SecureStore.getItemAsync(SECURE_TOKEN_KEY);
+  } catch {
+    return null;
+  }
 }
 
 export async function setAuthToken(token: string | null): Promise<void> {
@@ -51,10 +55,14 @@ export async function setAuthToken(token: string | null): Promise<void> {
     }
     return;
   }
-  if (token) {
-    await SecureStore.setItemAsync(SECURE_TOKEN_KEY, token);
-  } else {
-    await SecureStore.deleteItemAsync(SECURE_TOKEN_KEY);
+  try {
+    if (token) {
+      await SecureStore.setItemAsync(SECURE_TOKEN_KEY, token);
+    } else {
+      await SecureStore.deleteItemAsync(SECURE_TOKEN_KEY);
+    }
+  } catch {
+    // Ignore SecureStore failures if Android Keystore state is unavailable
   }
 }
 

@@ -144,13 +144,48 @@ const MainShell: React.FC = () => {
   );
 };
 
+interface ErrorBoundaryState {
+  error: Error | null;
+}
+
+class AppErrorBoundary extends React.Component<
+  { children: React.ReactNode },
+  ErrorBoundaryState
+> {
+  state: ErrorBoundaryState = { error: null };
+
+  static getDerivedStateFromError(error: Error): ErrorBoundaryState {
+    return { error };
+  }
+
+  render() {
+    if (this.state.error) {
+      return (
+        <View style={styles.errorContainer}>
+          <Text style={styles.errorTitle}>Something went wrong</Text>
+          <Text style={styles.errorMessage}>{this.state.error.message}</Text>
+          <Pressable
+            onPress={() => this.setState({ error: null })}
+            style={styles.errorRetry}
+          >
+            <Text style={styles.errorRetryText}>Retry</Text>
+          </Pressable>
+        </View>
+      );
+    }
+    return this.props.children;
+  }
+}
+
 export default function App() {
   return (
     <GestureHandlerRootView style={styles.root}>
       <SafeAreaProvider>
-        <AppProvider>
-          <MainShell />
-        </AppProvider>
+        <AppErrorBoundary>
+          <AppProvider>
+            <MainShell />
+          </AppProvider>
+        </AppErrorBoundary>
       </SafeAreaProvider>
     </GestureHandlerRootView>
   );
@@ -194,5 +229,34 @@ const styles = StyleSheet.create({
   },
   navLabel: {
     fontSize: 12,
+  },
+  errorContainer: {
+    flex: 1,
+    alignItems: 'center',
+    justifyContent: 'center',
+    padding: 24,
+    backgroundColor: '#121212',
+  },
+  errorTitle: {
+    fontSize: 18,
+    fontWeight: '600',
+    color: '#FFFFFF',
+    marginBottom: 8,
+  },
+  errorMessage: {
+    fontSize: 13,
+    color: '#CCCCCC',
+    textAlign: 'center',
+    marginBottom: 16,
+  },
+  errorRetry: {
+    paddingHorizontal: 20,
+    paddingVertical: 10,
+    borderRadius: 20,
+    backgroundColor: '#4F7CFF',
+  },
+  errorRetryText: {
+    color: '#FFFFFF',
+    fontWeight: '600',
   },
 });
