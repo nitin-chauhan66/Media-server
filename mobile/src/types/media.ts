@@ -117,7 +117,7 @@ export interface SystemSpecs {
 export type ThumbSize = 'sm' | 'md' | 'lg';
 export type GridDensity = 2 | 3 | 4 | 5;
 export type ThemePreference = 'system' | 'light' | 'dark';
-export type AppTab = 'photos' | 'albums' | 'search';
+export type AppTab = 'photos' | 'device' | 'albums' | 'search';
 
 export interface BackupSettings {
   enabled: boolean;

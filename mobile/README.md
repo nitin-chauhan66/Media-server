@@ -20,6 +20,9 @@ A fast, Google Photos-inspired mobile client for self-hosted **Lumina Photos (`l
 - **Camera Roll Auto-Backup (SHA-256 Deduplicated)**:
   - Foreground + periodic background task (`expo-background-task` + `expo-task-manager`) with Wi-Fi-only and include-videos toggles.
   - Computes local SHA-256 (`expo-crypto`) and checks `POST /api/media/check-hashes` before streaming multipart uploads (`expo-file-system` `UploadTask`), skipping files already on the server.
+- **On-Device Gallery**:
+  - Browse local photos and videos without a server connection, with device-folder selection and a full-screen viewer.
+  - Per-item cloud badges show whether each local asset is recorded as backed up; the backup toggle is also available directly in the gallery.
 - **Library, Albums & Fast Non-AI Metadata Search**:
   - Material Design 3 light & dark themes (System / Light / Dark).
   - Library utilities (**Favorites**, **Videos**, **Trash**) and Albums (create, rename, delete, add/remove items).

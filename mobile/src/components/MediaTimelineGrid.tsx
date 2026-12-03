@@ -99,6 +99,7 @@ export const MediaTimelineGrid: React.FC<MediaTimelineGridProps> = ({
   const listRef = useRef<FlashListRef<TimelineRow>>(null);
   const [selectedIds, setSelectedIds] = useState<Set<string>>(new Set());
   const [viewerIndex, setViewerIndex] = useState<number | null>(null);
+  const [viewerSession, setViewerSession] = useState(0);
   const [albumPickerOpen, setAlbumPickerOpen] = useState(false);
 
   const scrollFractionSV = useSharedValue(0);
@@ -106,16 +107,12 @@ export const MediaTimelineGrid: React.FC<MediaTimelineGridProps> = ({
   const pinchHandledSV = useSharedValue(false);
 
   const selectionMode = selectedIds.size > 0;
-  const selectionModeRef = useRef(selectionMode);
-  selectionModeRef.current = selectionMode;
 
   const tileSize = Math.floor((screenWidth - GAP * (gridColumns - 1)) / gridColumns);
   const thumbSize: ThumbSize = gridColumns >= 4 ? 'sm' : 'md';
   const authHeaders = useMemo(() => client.getAuthHeaders(), [client]);
 
   const timeline = useMemo(() => buildTimelineLayout(items), [items]);
-  const indexByIdRef = useRef(timeline.indexById);
-  indexByIdRef.current = timeline.indexById;
 
   const stepDensity = useCallback(
     (direction: 'in' | 'out') => {
@@ -175,16 +172,17 @@ export const MediaTimelineGrid: React.FC<MediaTimelineGridProps> = ({
 
   const handleTilePressId = useCallback(
     (id: string) => {
-      if (selectionModeRef.current) {
+      if (selectionMode) {
         toggleSelect(id);
         return;
       }
-      const idx = indexByIdRef.current.get(id);
+      const idx = timeline.indexById.get(id);
       if (idx !== undefined) {
+        setViewerSession((session) => session + 1);
         setViewerIndex(idx);
       }
     },
-    [toggleSelect],
+    [selectionMode, timeline.indexById, toggleSelect],
   );
 
   const handleTileLongPressId = useCallback(
@@ -446,9 +444,11 @@ export const MediaTimelineGrid: React.FC<MediaTimelineGridProps> = ({
       </GestureDetector>
 
       <MediaViewerModal
+        key={viewerSession}
         visible={viewerIndex !== null}
         items={items}
         initialIndex={viewerIndex ?? 0}
+        onIndexChange={setViewerIndex}
         onClose={handleCloseViewer}
       />
 

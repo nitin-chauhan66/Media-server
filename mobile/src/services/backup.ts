@@ -196,13 +196,13 @@ async function runBackupCycleInternal(options: BackupRunOptions = {}): Promise<B
   }
 
   const client = new LuminaClient(serverUrl, token);
-  const hashedCandidates: Array<{
+  const hashedCandidates: {
     asset: MediaLibrary.Asset;
     filename: string;
     localUri: string;
     sha256: string;
     mimeType: string;
-  }> = [];
+  }[] = [];
 
   for (let i = 0; i < candidates.length && hashedCandidates.length < MAX_UPLOADS_PER_CYCLE; i++) {
     if (options.signal?.aborted) break;

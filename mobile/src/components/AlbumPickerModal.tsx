@@ -5,8 +5,10 @@ import React, { useCallback, useMemo, useState } from 'react';
 import {
   ActivityIndicator,
   Alert,
+  KeyboardAvoidingView,
   Modal,
   Pressable,
+  Platform,
   StyleSheet,
   Text,
   TextInput,
@@ -246,12 +248,26 @@ export const AlbumPickerModal: React.FC<AlbumPickerModalProps> = ({
   );
 
   if (inline) {
-    return <View style={styles.inlineOverlay}>{sheetContent}</View>;
+    return (
+      <View style={styles.inlineOverlay}>
+        <KeyboardAvoidingView
+          behavior={Platform.OS === 'ios' ? 'padding' : 'height'}
+          style={styles.keyboardAvoider}
+        >
+          {sheetContent}
+        </KeyboardAvoidingView>
+      </View>
+    );
   }
 
   return (
     <Modal visible={visible} transparent animationType="slide" onRequestClose={onClose}>
-      {sheetContent}
+      <KeyboardAvoidingView
+        behavior={Platform.OS === 'ios' ? 'padding' : 'height'}
+        style={styles.keyboardAvoider}
+      >
+        {sheetContent}
+      </KeyboardAvoidingView>
     </Modal>
   );
 };
@@ -264,6 +280,9 @@ const styles = StyleSheet.create({
     bottom: 0,
     left: 0,
     zIndex: 30,
+  },
+  keyboardAvoider: {
+    flex: 1,
   },
   backdrop: {
     flex: 1,

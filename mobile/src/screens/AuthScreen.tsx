@@ -1,5 +1,5 @@
 import { MaterialIcons } from '@expo/vector-icons';
-import React, { useEffect, useState } from 'react';
+import React, { useState } from 'react';
 import {
   ActivityIndicator,
   KeyboardAvoidingView,
@@ -30,12 +30,6 @@ export const AuthScreen: React.FC = () => {
   const [showPassword, setShowPassword] = useState(false);
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState<string | null>(null);
-
-  useEffect(() => {
-    if (initialUrl) {
-      setServerInput(initialUrl);
-    }
-  }, [initialUrl]);
 
   const handleCheckServer = async () => {
     const norm = normalizeServerUrl(serverInput);
@@ -96,7 +90,7 @@ export const AuthScreen: React.FC = () => {
 
   return (
     <KeyboardAvoidingView
-      behavior={Platform.OS === 'ios' ? 'padding' : undefined}
+      behavior={Platform.OS === 'ios' ? 'padding' : 'height'}
       style={[styles.root, { backgroundColor: colors.background }]}
     >
       <ScrollView
@@ -105,6 +99,7 @@ export const AuthScreen: React.FC = () => {
           { paddingTop: insets.top + 36, paddingBottom: insets.bottom + 24 },
         ]}
         keyboardShouldPersistTaps="handled"
+        keyboardDismissMode="on-drag"
       >
         <View style={styles.brand}>
           <LuminaLogo size={48} />

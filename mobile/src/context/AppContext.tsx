@@ -7,6 +7,7 @@ import {
   clearSessionCaches,
   DEFAULT_BACKUP_SETTINGS,
   getAuthToken,
+  getBackupLedger,
   getBackupSettings,
   getCachedAlbums,
   getCachedMedia,
@@ -17,6 +18,7 @@ import {
   getThemePreference,
   isMediaCacheTruncated,
   setAuthToken,
+  setBackupLedger,
   setBackupSettings,
   setCachedAlbums,
   setCachedMedia,
@@ -167,12 +169,18 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
     skipped: 0,
   });
 
-  const clientRef = useRef(new LuminaClient(''));
+  const [client] = useState(() => new LuminaClient(''));
+  const clientRef = useRef(client);
   const syncInFlightRef = useRef(false);
   const allMediaRef = useRef<MediaItem[]>([]);
-  allMediaRef.current = allMedia;
   const backupSettingsRef = useRef<BackupSettings>(DEFAULT_BACKUP_SETTINGS);
-  backupSettingsRef.current = backupSettings;
+
+  useEffect(() => {
+    allMediaRef.current = allMedia;
+  }, [allMedia]);
+  useEffect(() => {
+    backupSettingsRef.current = backupSettings;
+  }, [backupSettings]);
 
   const commitMedia = useCallback((next: MediaItem[], persist = true) => {
     allMediaRef.current = next;
@@ -649,6 +657,7 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
     }
 
     const assets = result.assets;
+    const backupLedger = await getBackupLedger();
     setUploadStatus({
       active: true,
       completed: 0,
@@ -659,6 +668,8 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
 
     let uploaded = 0;
     let failed = 0;
+    let ledgerChanged = false;
+    let ledgerError: unknown = null;
     const newItems: MediaItem[] = [];
 
     for (let i = 0; i < assets.length; i++) {
@@ -683,6 +694,14 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
         );
         newItems.push(item);
         uploaded += 1;
+        if (asset.assetId) {
+          backupLedger[asset.assetId] = {
+            sha256: item.sha256,
+            serverMediaId: item.id,
+            backedUpAt: new Date().toISOString(),
+          };
+          ledgerChanged = true;
+        }
       } catch (err) {
         if (err instanceof ApiError && err.status === 401) {
           setUploadStatus({
@@ -710,6 +729,22 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
       total: assets.length,
       currentFraction: 1,
     });
+
+    if (ledgerChanged) {
+      try {
+        await setBackupLedger(backupLedger);
+      } catch (err) {
+        ledgerError = err;
+      }
+    }
+
+    if (ledgerError) {
+      throw new Error(
+        `Uploaded ${uploaded} file(s), but could not save local backup status: ${
+          ledgerError instanceof Error ? ledgerError.message : 'storage error'
+        }`,
+      );
+    }
 
     return { uploaded, failed };
   }, [commitMedia, signOut]);
@@ -748,8 +783,8 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
   );
 
   const authValue = useMemo<AppAuthContextValue>(
-    () => ({ ready, serverUrl: serverUrlState, user, client: clientRef.current }),
-    [ready, serverUrlState, user],
+    () => ({ ready, serverUrl: serverUrlState, user, client }),
+    [ready, serverUrlState, user, client],
   );
 
   const libraryValue = useMemo<LibraryContextValue>(
