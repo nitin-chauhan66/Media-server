@@ -8,6 +8,7 @@ import './src/services/backup';
 import { AppProvider, useAppAuth, useTheme } from './src/context/AppContext';
 import { AlbumsScreen } from './src/screens/AlbumsScreen';
 import { AuthScreen } from './src/screens/AuthScreen';
+import { DeviceGalleryScreen } from './src/screens/DeviceGalleryScreen';
 import { PhotosScreen } from './src/screens/PhotosScreen';
 import { SearchScreen } from './src/screens/SearchScreen';
 import { SettingsModal } from './src/screens/SettingsModal';
@@ -15,6 +16,7 @@ import type { AppTab } from './src/types/media';
 
 const TABS = [
   { key: 'photos', label: 'Photos', icon: 'photo' },
+  { key: 'device', label: 'On device', icon: 'folder' },
   { key: 'albums', label: 'Library', icon: 'photo-album' },
   { key: 'search', label: 'Search', icon: 'search' },
 ] as const;
@@ -26,21 +28,27 @@ const MainShell: React.FC = () => {
   const [tab, setTab] = useState<AppTab>('photos');
   const [visitedTabs, setVisitedTabs] = useState<{
     photos: boolean;
+    device: boolean;
     albums: boolean;
     search: boolean;
   }>({
     photos: true,
+    device: false,
     albums: false,
     search: false,
   });
   const [settingsOpen, setSettingsOpen] = useState(false);
+  const [settingsSession, setSettingsSession] = useState(0);
 
   const handleSelectTab = useCallback((next: AppTab) => {
     setTab(next);
     setVisitedTabs((prev) => (prev[next] ? prev : { ...prev, [next]: true }));
   }, []);
 
-  const openSettings = useCallback(() => setSettingsOpen(true), []);
+  const openSettings = useCallback(() => {
+    setSettingsSession((session) => session + 1);
+    setSettingsOpen(true);
+  }, []);
   const closeSettings = useCallback(() => setSettingsOpen(false), []);
 
   if (!ready) {
@@ -82,6 +90,14 @@ const MainShell: React.FC = () => {
             <AlbumsScreen />
           </View>
         ) : null}
+        {visitedTabs.device ? (
+          <View
+            style={[styles.tabPane, tab !== 'device' && styles.hiddenPane]}
+            pointerEvents={tab === 'device' ? 'auto' : 'none'}
+          >
+            <DeviceGalleryScreen onOpenSettings={openSettings} />
+          </View>
+        ) : null}
         {visitedTabs.search ? (
           <View
             style={[styles.tabPane, tab !== 'search' && styles.hiddenPane]}
@@ -109,6 +125,9 @@ const MainShell: React.FC = () => {
             <Pressable
               key={item.key}
               onPress={() => handleSelectTab(item.key)}
+              accessibilityRole="tab"
+              accessibilityLabel={item.label}
+              accessibilityState={{ selected: active }}
               style={styles.navItem}
             >
               <View
@@ -139,7 +158,11 @@ const MainShell: React.FC = () => {
         })}
       </View>
 
-      <SettingsModal visible={settingsOpen} onClose={closeSettings} />
+      <SettingsModal
+        key={settingsSession}
+        visible={settingsOpen}
+        onClose={closeSettings}
+      />
     </View>
   );
 };

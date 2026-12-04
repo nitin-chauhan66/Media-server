@@ -1,12 +1,14 @@
 import { MaterialIcons } from '@expo/vector-icons';
 import { FlashList } from '@shopify/flash-list';
 import { Image } from 'expo-image';
-import React, { useCallback, useEffect, useMemo, useState } from 'react';
+import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import {
   ActivityIndicator,
   Alert,
+  KeyboardAvoidingView,
   Modal,
   Pressable,
+  Platform,
   StyleSheet,
   Text,
   TextInput,
@@ -138,6 +140,10 @@ const RenameAlbumModal = React.memo<{
 }>(function RenameAlbumModal({ visible, value, onChangeText, onCancel, onSubmit, colors }) {
   return (
     <Modal visible={visible} transparent animationType="fade" onRequestClose={onCancel}>
+      <KeyboardAvoidingView
+        behavior={Platform.OS === 'ios' ? 'padding' : 'height'}
+        style={styles.keyboardAvoider}
+      >
       <Pressable style={[styles.modalBackdrop, { backgroundColor: colors.scrim }]} onPress={onCancel}>
         <Pressable
           style={[styles.dialog, { backgroundColor: colors.surface }]}
@@ -166,6 +172,7 @@ const RenameAlbumModal = React.memo<{
           </View>
         </Pressable>
       </Pressable>
+      </KeyboardAvoidingView>
     </Modal>
   );
 });
@@ -181,7 +188,10 @@ export const AlbumsScreen: React.FC = () => {
 
   const [activeView, setActiveView] = useState<CollectionView | null>(null);
   const [albumItems, setAlbumItems] = useState<MediaItem[]>([]);
+  const [albumItemsAlbumId, setAlbumItemsAlbumId] = useState<string | null>(null);
   const [albumLoading, setAlbumLoading] = useState(false);
+  const [albumError, setAlbumError] = useState<string | null>(null);
+  const albumRequestIdRef = useRef(0);
 
   const [createOpen, setCreateOpen] = useState(false);
   const [albumNameDraft, setAlbumNameDraft] = useState('');
@@ -193,21 +203,32 @@ export const AlbumsScreen: React.FC = () => {
 
   const loadAlbumItems = useCallback(
     async (albumId: string) => {
+      const requestId = ++albumRequestIdRef.current;
       setAlbumLoading(true);
+      setAlbumError(null);
       try {
         const res = await client.listMedia({ albumId, limit: 500 });
+        if (requestId !== albumRequestIdRef.current) return;
         setAlbumItems(res.items);
+        setAlbumItemsAlbumId(albumId);
+      } catch (err) {
+        if (requestId === albumRequestIdRef.current) {
+          setAlbumError(err instanceof Error ? err.message : 'Could not load this album');
+        }
       } finally {
-        setAlbumLoading(false);
+        if (requestId === albumRequestIdRef.current) setAlbumLoading(false);
       }
     },
     [client],
   );
 
   useEffect(() => {
-    if (activeView?.kind === 'album') {
-      loadAlbumItems(activeView.album.id);
-    }
+    if (activeView?.kind !== 'album') return;
+    const albumId = activeView.album.id;
+    void Promise.resolve().then(() => loadAlbumItems(albumId));
+    return () => {
+      albumRequestIdRef.current += 1;
+    };
   }, [activeView, loadAlbumItems]);
 
   const handleCreateAlbum = useCallback(async () => {
@@ -254,6 +275,8 @@ export const AlbumsScreen: React.FC = () => {
   );
 
   const handleOpenAlbum = useCallback((album: Album) => {
+    setAlbumLoading(true);
+    setAlbumError(null);
     setActiveView({ kind: 'album', album });
   }, []);
 
@@ -369,11 +392,14 @@ export const AlbumsScreen: React.FC = () => {
       emptySubtitle = 'Items moved to Trash can be restored or permanently deleted.';
     } else {
       title = activeView.album.name;
-      viewItems = albumItems;
+      viewItems =
+        albumItemsAlbumId === activeView.album.id ? albumItems : [];
       emptyIcon = 'photo-album';
       emptyTitle = 'Album is empty';
       emptySubtitle = 'Long-press photos in the Photos tab to add them to this album.';
     }
+    const albumHasLoaded =
+      activeView.kind === 'album' && albumItemsAlbumId === activeView.album.id;
 
     const viewKey =
       activeView.kind === 'album' ? `album:${activeView.album.id}` : activeView.kind;
@@ -420,30 +446,60 @@ export const AlbumsScreen: React.FC = () => {
           )}
         </View>
 
-        {activeView.kind === 'album' && albumLoading && albumItems.length === 0 ? (
+        {activeView.kind === 'album' && !albumHasLoaded && albumLoading ? (
           <View style={styles.center}>
             <ActivityIndicator size="large" color={colors.primary} />
           </View>
+        ) : activeView.kind === 'album' && !albumHasLoaded && albumError ? (
+          <View style={styles.center}>
+            <MaterialIcons name="cloud-off" size={40} color={colors.error} />
+            <Text style={[styles.emptySub, { color: colors.onSurfaceVariant }]}>
+              Could not load this album. Check your connection and try again.
+            </Text>
+            <Pressable
+              accessibilityRole="button"
+              onPress={() => loadAlbumItems(activeView.album.id)}
+              style={[styles.dialogPrimary, { backgroundColor: colors.primary }]}
+            >
+              <Text style={{ color: colors.onPrimary, fontWeight: '600' }}>Retry</Text>
+            </Pressable>
+          </View>
         ) : (
-          <MediaTimelineGrid
-            key={viewKey}
-            items={viewItems}
-            emptyIcon={emptyIcon}
-            emptyTitle={emptyTitle}
-            emptySubtitle={emptySubtitle}
-            isTrashView={isTrashView}
-            albumId={activeView.kind === 'album' ? activeView.album.id : undefined}
-            onRemovedFromAlbum={(removedIds) => {
-              const removedSet = new Set(removedIds);
-              setAlbumItems((prev) => prev.filter((m) => !removedSet.has(m.id)));
-            }}
-            onRefresh={() =>
-              activeView.kind === 'album'
-                ? loadAlbumItems(activeView.album.id)
-                : refreshLibrary(false)
-            }
-            refreshing={activeView.kind === 'album' ? albumLoading : syncing}
-          />
+          <>
+            {activeView.kind === 'album' && albumHasLoaded && albumError ? (
+              <View style={[styles.albumError, { backgroundColor: colors.errorContainer }]}>
+                <Text style={[styles.albumErrorText, { color: colors.onErrorContainer }]}>
+                  Could not refresh this album. Showing previously loaded items.
+                </Text>
+                <Pressable
+                  accessibilityRole="button"
+                  accessibilityLabel="Retry loading album"
+                  onPress={() => loadAlbumItems(activeView.album.id)}
+                >
+                  <Text style={[styles.albumRetry, { color: colors.onErrorContainer }]}>Retry</Text>
+                </Pressable>
+              </View>
+            ) : null}
+            <MediaTimelineGrid
+              key={viewKey}
+              items={viewItems}
+              emptyIcon={emptyIcon}
+              emptyTitle={emptyTitle}
+              emptySubtitle={emptySubtitle}
+              isTrashView={isTrashView}
+              albumId={activeView.kind === 'album' ? activeView.album.id : undefined}
+              onRemovedFromAlbum={(removedIds) => {
+                const removedSet = new Set(removedIds);
+                setAlbumItems((prev) => prev.filter((m) => !removedSet.has(m.id)));
+              }}
+              onRefresh={() =>
+                activeView.kind === 'album'
+                  ? loadAlbumItems(activeView.album.id)
+                  : refreshLibrary(false)
+              }
+              refreshing={activeView.kind === 'album' ? albumLoading : syncing}
+            />
+          </>
         )}
 
         <RenameAlbumModal
@@ -495,6 +551,10 @@ export const AlbumsScreen: React.FC = () => {
       />
 
       <Modal visible={createOpen} transparent animationType="fade" onRequestClose={() => setCreateOpen(false)}>
+        <KeyboardAvoidingView
+          behavior={Platform.OS === 'ios' ? 'padding' : 'height'}
+          style={styles.keyboardAvoider}
+        >
         <Pressable
           style={[styles.modalBackdrop, { backgroundColor: colors.scrim }]}
           onPress={() => setCreateOpen(false)}
@@ -529,6 +589,7 @@ export const AlbumsScreen: React.FC = () => {
             </View>
           </Pressable>
         </Pressable>
+        </KeyboardAvoidingView>
       </Modal>
     </View>
   );
@@ -542,6 +603,23 @@ const styles = StyleSheet.create({
     flex: 1,
     alignItems: 'center',
     justifyContent: 'center',
+    padding: 24,
+    gap: 12,
+  },
+  albumError: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    gap: 12,
+    paddingHorizontal: 16,
+    paddingVertical: 10,
+  },
+  albumErrorText: {
+    flex: 1,
+    fontSize: 13,
+  },
+  albumRetry: {
+    fontSize: 13,
+    fontWeight: '600',
   },
   topBar: {
     flexDirection: 'row',
@@ -673,6 +751,9 @@ const styles = StyleSheet.create({
     flex: 1,
     justifyContent: 'center',
     paddingHorizontal: 24,
+  },
+  keyboardAvoider: {
+    flex: 1,
   },
   dialog: {
     borderRadius: 24,

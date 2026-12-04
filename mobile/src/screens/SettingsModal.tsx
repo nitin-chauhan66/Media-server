@@ -4,7 +4,9 @@ import React, { useEffect, useState } from 'react';
 import {
   ActivityIndicator,
   Alert,
+  KeyboardAvoidingView,
   Modal,
+  Platform,
   Pressable,
   ScrollView,
   StyleSheet,
@@ -51,11 +53,8 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({ visible, onClose }
   useEffect(() => {
     if (visible) {
       refreshSpecs();
-      setServerDraft(serverUrl ?? '');
-      setServerError(null);
-      setServerOpen(false);
     }
-  }, [visible, refreshSpecs, serverUrl]);
+  }, [visible, refreshSpecs]);
 
   const handleSaveServerUrl = async () => {
     setServerBusy(true);
@@ -142,11 +141,17 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({ visible, onClose }
           <View style={{ width: 40 }} />
         </View>
 
-        <ScrollView
-          contentContainerStyle={[styles.scroll, { paddingBottom: insets.bottom + 28 }]}
-          showsVerticalScrollIndicator={false}
-          keyboardShouldPersistTaps="handled"
+        <KeyboardAvoidingView
+          behavior={Platform.OS === 'ios' ? 'padding' : 'height'}
+          keyboardVerticalOffset={insets.top + 8}
+          style={styles.keyboardArea}
         >
+          <ScrollView
+            contentContainerStyle={[styles.scroll, { paddingBottom: insets.bottom + 28 }]}
+            showsVerticalScrollIndicator={false}
+            keyboardShouldPersistTaps="handled"
+            keyboardDismissMode="on-drag"
+          >
           {/* Account Card */}
           <View style={[styles.card, { backgroundColor: colors.surfaceContainer }]}>
             <View style={styles.accountRow}>
@@ -235,10 +240,12 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({ visible, onClose }
               <View style={{ flex: 1 }}>
                 <Text style={[styles.rowTitle, { color: colors.onSurface }]}>Auto-backup</Text>
                 <Text style={[styles.rowSub, { color: colors.onSurfaceVariant }]}>
-                  Automatically back up new photos & videos in the background
+                  Automatically back up new photos & videos. Turn this off to pause background uploads.
                 </Text>
               </View>
               <Switch
+                accessibilityLabel="Automatic photo backup"
+                accessibilityHint="Automatically back up new photos and videos. Turn off to pause background uploads."
                 value={backupSettings.enabled}
                 onValueChange={(v) => updateBackupSettings({ enabled: v })}
                 trackColor={{ true: colors.primary, false: colors.outlineVariant }}
@@ -255,6 +262,8 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({ visible, onClose }
                 </Text>
               </View>
               <Switch
+                accessibilityLabel="Wi-Fi only"
+                accessibilityHint="Pause background uploads when using cellular data."
                 value={backupSettings.wifiOnly}
                 onValueChange={(v) => updateBackupSettings({ wifiOnly: v })}
                 trackColor={{ true: colors.primary, false: colors.outlineVariant }}
@@ -271,6 +280,8 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({ visible, onClose }
                 </Text>
               </View>
               <Switch
+                accessibilityLabel="Include videos in backup"
+                accessibilityHint="Back up camera roll videos alongside photos."
                 value={backupSettings.includeVideos}
                 onValueChange={(v) => updateBackupSettings({ includeVideos: v })}
                 trackColor={{ true: colors.primary, false: colors.outlineVariant }}
@@ -496,7 +507,8 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({ visible, onClose }
             <MaterialIcons name="logout" size={18} color={colors.onErrorContainer} />
             <Text style={[styles.signOutText, { color: colors.onErrorContainer }]}>Sign out</Text>
           </Pressable>
-        </ScrollView>
+          </ScrollView>
+        </KeyboardAvoidingView>
       </View>
     </Modal>
   );
@@ -504,6 +516,9 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({ visible, onClose }
 
 const styles = StyleSheet.create({
   root: {
+    flex: 1,
+  },
+  keyboardArea: {
     flex: 1,
   },
   header: {

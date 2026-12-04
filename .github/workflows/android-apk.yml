@@ -1,4 +1,4 @@
-name: Build Android APK
+name: Build Android APK (EAS Local)
 
 on:
   push:
@@ -13,8 +13,8 @@ on:
       - ".github/workflows/android-apk.yml"
   workflow_dispatch:
     inputs:
-      build_type:
-        description: "EAS Android APK profile"
+      profile:
+        description: "EAS Android build profile"
         required: true
         default: "production"
         type: choice
@@ -23,13 +23,18 @@ on:
           - preview
           - development
 
+permissions:
+  contents: read
+
 jobs:
-  eas-workflow:
-    name: Run EAS Workflow (${{ inputs.build_type || 'production' }})
+  build-android:
+    name: Build Android APK
     runs-on: ubuntu-latest
     defaults:
       run:
         working-directory: mobile
+    env:
+      BUILD_PROFILE: ${{ github.event_name == 'workflow_dispatch' && inputs.profile || github.event_name == 'pull_request' && 'preview' || 'production' }}
 
     steps:
       - name: Checkout repository
@@ -39,6 +44,14 @@ jobs:
         uses: actions/setup-node@v7
         with:
           node-version: "22"
+          cache: npm
+          cache-dependency-path: mobile/package-lock.json
+
+      - name: Setup Java
+        uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: "17"
 
       - name: Setup Expo and EAS
         uses: expo/expo-github-action@v8
@@ -46,9 +59,29 @@ jobs:
           eas-version: latest
           token: ${{ secrets.EXPO_TOKEN }}
 
-      - name: Run EAS Android APK workflow
+      - name: Install dependencies
+        run: npm ci
+
+      - name: Typecheck and test
         run: |
-          eas workflow:run .eas/workflows/build-apk.yml \
-            --input profile=${{ inputs.build_type || 'production' }} \
+          npm run typecheck
+          npm test
+
+      - name: Build Android APK locally
+        run: |
+          mkdir -p build
+          eas build \
+            --platform android \
+            --profile "$BUILD_PROFILE" \
+            --local \
+            --output "$GITHUB_WORKSPACE/mobile/build/lumina-photos-$BUILD_PROFILE.apk" \
             --non-interactive \
-            --wait
+            --freeze-credentials
+
+      - name: Upload APK artifact
+        uses: actions/upload-artifact@v7
+        with:
+          name: lumina-photos-android-${{ github.run_number }}
+          path: mobile/build/lumina-photos-*.apk
+          if-no-files-found: error
+          retention-days: 14

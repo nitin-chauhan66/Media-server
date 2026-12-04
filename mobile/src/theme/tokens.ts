@@ -18,6 +18,7 @@ export interface LuminaColors {
   errorContainer: string;
   onErrorContainer: string;
   valid: string;
+  onValid: string;
   star: string;
   scrim: string;
   placeholder: string;
@@ -44,6 +45,7 @@ export const LIGHT_COLORS: LuminaColors = {
   errorContainer: '#f9dedc',
   onErrorContainer: '#410e0b',
   valid: '#188038',
+  onValid: '#ffffff',
   star: '#fbbc04',
   scrim: 'rgba(0, 0, 0, 0.55)',
   placeholder: '#e3e8f0',
@@ -70,6 +72,7 @@ export const DARK_COLORS: LuminaColors = {
   errorContainer: '#8c1d18',
   onErrorContainer: '#f9dedc',
   valid: '#81c995',
+  onValid: '#062e6f',
   star: '#fbbc04',
   scrim: 'rgba(0, 0, 0, 0.72)',
   placeholder: '#252629',

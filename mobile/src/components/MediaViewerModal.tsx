@@ -9,10 +9,12 @@ import {
   ActivityIndicator,
   Alert,
   FlatList,
+  KeyboardAvoidingView,
   Modal,
   type NativeScrollEvent,
   type NativeSyntheticEvent,
   Pressable,
+  Platform,
   ScrollView,
   StyleSheet,
   Text,
@@ -40,6 +42,7 @@ interface MediaViewerModalProps {
   visible: boolean;
   items: MediaItem[];
   initialIndex: number;
+  onIndexChange: (index: number) => void;
   onClose: () => void;
 }
 
@@ -383,6 +386,7 @@ export const MediaViewerModal: React.FC<MediaViewerModalProps> = ({
   visible,
   items,
   initialIndex,
+  onIndexChange,
   onClose,
 }) => {
   const { colors } = useTheme();
@@ -412,43 +416,27 @@ export const MediaViewerModal: React.FC<MediaViewerModalProps> = ({
     return cleanupLastTempFile;
   }, [visible, cleanupLastTempFile]);
 
-  const [currentIndex, setCurrentIndex] = useState(initialIndex);
+  const currentIndex = Math.max(0, Math.min(initialIndex, Math.max(items.length - 1, 0)));
   const [chromeVisible, setChromeVisible] = useState(true);
   const [isZoomed, setIsZoomed] = useState(false);
   const [infoOpen, setInfoOpen] = useState(false);
   const [albumPickerOpen, setAlbumPickerOpen] = useState(false);
   const [busyAction, setBusyAction] = useState<string | null>(null);
-  const [captionDraft, setCaptionDraft] = useState('');
+  const [captionDraftState, setCaptionDraftState] = useState<{
+    itemId: string;
+    value: string;
+  } | null>(null);
 
   const backdropOpacity = useSharedValue(1);
   const backdropStyle = useAnimatedStyle(() => ({
     opacity: backdropOpacity.get(),
   }));
 
-  useEffect(() => {
-    if (visible) {
-      const clamped = Math.max(0, Math.min(items.length - 1, initialIndex));
-      setCurrentIndex(clamped);
-      setIsZoomed(false);
-      setInfoOpen(false);
-      setChromeVisible(true);
-      backdropOpacity.set(1);
-    }
-  }, [visible, initialIndex, items.length, backdropOpacity]);
-
-  useEffect(() => {
-    if (visible && items.length > 0 && currentIndex >= items.length) {
-      setCurrentIndex(items.length - 1);
-    }
-  }, [visible, items.length, currentIndex]);
-
   const currentItem = items[currentIndex] ?? null;
-
-  useEffect(() => {
-    if (currentItem) {
-      setCaptionDraft(currentItem.caption ?? '');
-    }
-  }, [currentItem]);
+  const captionDraft =
+    currentItem && captionDraftState?.itemId === currentItem.id
+      ? captionDraftState.value
+      : currentItem?.caption ?? '';
 
   const authHeaders = useMemo(() => client.getAuthHeaders(), [client]);
 
@@ -566,11 +554,11 @@ export const MediaViewerModal: React.FC<MediaViewerModalProps> = ({
     (e: NativeSyntheticEvent<NativeScrollEvent>) => {
       const idx = Math.round(e.nativeEvent.contentOffset.x / Math.max(1, screenW));
       if (idx >= 0 && idx < items.length) {
-        setCurrentIndex(idx);
+        onIndexChange(idx);
         setIsZoomed(false);
       }
     },
-    [screenW, items.length],
+    [screenW, items.length, onIndexChange],
   );
 
   const renderSlide = useCallback(
@@ -726,7 +714,11 @@ export const MediaViewerModal: React.FC<MediaViewerModalProps> = ({
 
         {/* EXIF & Metadata Info Sheet (in-modal overlay avoids iOS nested Modal conflicts) */}
         {infoOpen ? (
-          <View style={styles.infoOverlay}>
+          <KeyboardAvoidingView
+            behavior={Platform.OS === 'ios' ? 'padding' : 'height'}
+            keyboardVerticalOffset={insets.top}
+            style={styles.infoOverlay}
+          >
             <Pressable
               style={[styles.infoBackdrop, { backgroundColor: colors.scrim }]}
               onPress={closeInfo}
@@ -753,12 +745,17 @@ export const MediaViewerModal: React.FC<MediaViewerModalProps> = ({
                   <ScrollView
                     showsVerticalScrollIndicator={false}
                     keyboardShouldPersistTaps="handled"
+                    keyboardDismissMode="on-drag"
                     style={{ maxHeight: screenH * 0.68 }}
                   >
                     <View style={styles.captionBox}>
                       <TextInput
                         value={captionDraft}
-                        onChangeText={setCaptionDraft}
+                        onChangeText={(value) => {
+                          if (currentItem) {
+                            setCaptionDraftState({ itemId: currentItem.id, value });
+                          }
+                        }}
                         placeholder="Add a description"
                         placeholderTextColor={colors.onSurfaceVariant}
                         style={[
@@ -829,7 +826,7 @@ export const MediaViewerModal: React.FC<MediaViewerModalProps> = ({
                 ) : null}
               </Pressable>
             </Pressable>
-          </View>
+          </KeyboardAvoidingView>
         ) : null}
 
         {currentItem ? (
