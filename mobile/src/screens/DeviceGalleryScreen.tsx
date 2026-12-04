@@ -21,6 +21,7 @@ import {
   Pressable,
   ScrollView,
   StyleSheet,
+  Switch,
   Text,
   View,
   useWindowDimensions,
@@ -29,6 +30,11 @@ import { useSafeAreaInsets } from 'react-native-safe-area-context';
 import { useAppActions, useLibrary, useTheme, useTransferStatus } from '../context/AppContext';
 import { getBackupLedger, type BackupLedgerEntry } from '../storage/store';
 import type { LuminaColors } from '../theme/tokens';
+import {
+  getDefaultBackupFolderIds,
+  isBackupFolderEnabled,
+  isCameraRollFolder,
+} from '../utils/backupFolders';
 
 const PAGE_SIZE = 72;
 const GRID_GAP = 2;
@@ -147,8 +153,18 @@ const DeviceMediaTile = React.memo<DeviceMediaTileProps>(function DeviceMediaTil
   );
 });
 
-export const DeviceGalleryScreen: React.FC<{ onOpenSettings: () => void }> = ({
+interface DeviceGalleryScreenProps {
+  onOpenSettings: () => void;
+  isActive?: boolean;
+  cameraRollOnly?: boolean;
+  onOpenServerPhotos?: () => void;
+}
+
+export const DeviceGalleryScreen: React.FC<DeviceGalleryScreenProps> = ({
   onOpenSettings,
+  isActive = true,
+  cameraRollOnly = false,
+  onOpenServerPhotos,
 }) => {
   const { colors } = useTheme();
   const { gridColumns } = useLibrary();
@@ -182,6 +198,7 @@ export const DeviceGalleryScreen: React.FC<{ onOpenSettings: () => void }> = ({
   const tileSize = Math.floor((width - GRID_GAP * (gridColumns - 1)) / gridColumns);
 
   useEffect(() => {
+    if (!isActive) return;
     let active = true;
     (async () => {
       try {
@@ -200,6 +217,9 @@ export const DeviceGalleryScreen: React.FC<{ onOpenSettings: () => void }> = ({
         const albumDetails = await getDeviceAlbums();
         if (!active) return;
         setAlbums(albumDetails);
+        if (cameraRollOnly) {
+          setSelectedAlbum(albumDetails.find((album) => isCameraRollFolder(album.title)) ?? null);
+        }
         setPermissionReady(true);
       } catch (err) {
         if (!active) return;
@@ -211,7 +231,7 @@ export const DeviceGalleryScreen: React.FC<{ onOpenSettings: () => void }> = ({
     return () => {
       active = false;
     };
-  }, []);
+  }, [cameraRollOnly, isActive]);
 
   const loadAssets = useCallback(
     async (reset: boolean, preserveItems = false) => {
@@ -273,6 +293,7 @@ export const DeviceGalleryScreen: React.FC<{ onOpenSettings: () => void }> = ({
   }, [permissionReady, selectedAlbum, loadAssets]);
 
   useEffect(() => {
+    if (!isActive) return;
     let active = true;
     const subscription = AppState.addEventListener('change', (state) => {
       if (state !== 'active') return;
@@ -305,7 +326,7 @@ export const DeviceGalleryScreen: React.FC<{ onOpenSettings: () => void }> = ({
       active = false;
       subscription.remove();
     };
-  }, [permissionReady, loadAssets]);
+  }, [isActive, permissionReady, loadAssets]);
 
   useEffect(() => {
     let active = true;
@@ -412,6 +433,40 @@ export const DeviceGalleryScreen: React.FC<{ onOpenSettings: () => void }> = ({
   );
 
   const title = selectedAlbum?.title ?? 'All photos';
+  const backupFolders = albums.map((item) => ({
+    id: item.album.id,
+    title: item.title,
+  }));
+  const defaultIncludedIds = getDefaultBackupFolderIds(backupFolders);
+
+  const toggleFolderBackup = useCallback(
+    (folder: DeviceAlbum) => {
+      if (isCameraRollFolder(folder.title)) return;
+      const includedIds = new Set(
+        backupSettings.includedAlbumIds ??
+          getDefaultBackupFolderIds(
+            albums.map((item) => ({ id: item.album.id, title: item.title })),
+          ),
+      );
+      if (includedIds.has(folder.album.id)) {
+        includedIds.delete(folder.album.id);
+      } else {
+        includedIds.add(folder.album.id);
+      }
+      for (const album of albums) {
+        if (isCameraRollFolder(album.title)) includedIds.add(album.album.id);
+      }
+      void updateBackupSettings({ includedAlbumIds: [...includedIds] }).catch((err: unknown) => {
+        setError(err instanceof Error ? err.message : 'Could not update folder backup settings');
+      });
+    },
+    [albums, backupSettings.includedAlbumIds, updateBackupSettings],
+  );
+  const toggleGlobalBackup = useCallback(() => {
+    void updateBackupSettings({ enabled: !backupSettings.enabled }).catch((err: unknown) => {
+      setError(err instanceof Error ? err.message : 'Could not update backup settings');
+    });
+  }, [backupSettings.enabled, updateBackupSettings]);
 
   return (
     <View style={[styles.root, { backgroundColor: colors.background }]}>
@@ -425,13 +480,15 @@ export const DeviceGalleryScreen: React.FC<{ onOpenSettings: () => void }> = ({
           },
         ]}
       >
-        <Text style={[styles.screenTitle, { color: colors.onSurface }]}>On device</Text>
+        <Text style={[styles.screenTitle, { color: colors.onSurface }]}>
+          {cameraRollOnly ? 'Photos' : 'On device'}
+        </Text>
         <View style={styles.headerActions}>
           <Pressable
             accessibilityRole="switch"
             accessibilityState={{ checked: backupSettings.enabled }}
             accessibilityLabel="Automatic photo backup"
-            onPress={() => updateBackupSettings({ enabled: !backupSettings.enabled })}
+            onPress={toggleGlobalBackup}
             style={[
               styles.backupState,
               { backgroundColor: colors.surfaceContainer },
@@ -446,6 +503,17 @@ export const DeviceGalleryScreen: React.FC<{ onOpenSettings: () => void }> = ({
               Backup {backupSettings.enabled ? 'on' : 'off'}
             </Text>
           </Pressable>
+          {cameraRollOnly && onOpenServerPhotos ? (
+            <Pressable
+              accessibilityRole="button"
+              accessibilityLabel="View server photos"
+              onPress={onOpenServerPhotos}
+              style={[styles.settingsButton, { backgroundColor: colors.surfaceContainer }]}
+              hitSlop={6}
+            >
+              <MaterialIcons name="cloud-queue" size={20} color={colors.onSurfaceVariant} />
+            </Pressable>
+          ) : null}
           <Pressable
             accessibilityLabel="Open settings"
             onPress={onOpenSettings}
@@ -457,18 +525,20 @@ export const DeviceGalleryScreen: React.FC<{ onOpenSettings: () => void }> = ({
         </View>
       </View>
 
-      <Pressable
-        accessibilityRole="button"
-        accessibilityLabel={`Choose folder. Current folder: ${title}`}
-        onPress={() => setFolderPickerOpen(true)}
-        style={[styles.folderButton, { borderBottomColor: colors.outlineVariant }]}
-      >
-        <MaterialIcons name="folder-open" size={19} color={colors.primary} />
-        <Text style={[styles.folderTitle, { color: colors.onSurface }]} numberOfLines={1}>
-          {title}
-        </Text>
-        <MaterialIcons name="expand-more" size={22} color={colors.onSurfaceVariant} />
-      </Pressable>
+      {!cameraRollOnly ? (
+        <Pressable
+          accessibilityRole="button"
+          accessibilityLabel={`Choose folder. Current folder: ${title}`}
+          onPress={() => setFolderPickerOpen(true)}
+          style={[styles.folderButton, { borderBottomColor: colors.outlineVariant }]}
+        >
+          <MaterialIcons name="folder-open" size={19} color={colors.primary} />
+          <Text style={[styles.folderTitle, { color: colors.onSurface }]} numberOfLines={1}>
+            {title}
+          </Text>
+          <MaterialIcons name="expand-more" size={22} color={colors.onSurfaceVariant} />
+        </Pressable>
+      ) : null}
 
       {error ? (
         <View style={[styles.errorBanner, { backgroundColor: colors.errorContainer }]}>
@@ -553,6 +623,10 @@ export const DeviceGalleryScreen: React.FC<{ onOpenSettings: () => void }> = ({
                 <MaterialIcons name="close" size={22} color={colors.onSurfaceVariant} />
               </Pressable>
             </View>
+            <Text style={[styles.folderBackupHint, { color: colors.onSurfaceVariant }]}>
+              Camera Roll is selected by default and always included when backup is on. Use the
+              switches to include other folders.
+            </Text>
             <ScrollView style={styles.folderList} keyboardShouldPersistTaps="handled">
               <FolderRow
                 title="All photos"
@@ -567,8 +641,15 @@ export const DeviceGalleryScreen: React.FC<{ onOpenSettings: () => void }> = ({
                   title={item.title}
                   count={item.assetCount}
                   selected={selectedAlbum?.album.id === item.album.id}
+                  backupEnabled={isBackupFolderEnabled(
+                    { id: item.album.id, title: item.title },
+                    backupSettings.includedAlbumIds,
+                    defaultIncludedIds,
+                  )}
+                  backupLocked={isCameraRollFolder(item.title)}
                   colors={colors}
                   onPress={() => handleSelectAlbum(item)}
+                  onToggleBackup={() => toggleFolderBackup(item)}
                 />
               ))}
             </ScrollView>
@@ -661,33 +742,61 @@ const FolderRow: React.FC<{
   title: string;
   count: number | null;
   selected: boolean;
+  backupEnabled?: boolean;
+  backupLocked?: boolean;
   colors: LuminaColors;
   onPress: () => void;
-}> = ({ title, count, selected, colors, onPress }) => (
-  <Pressable
-    accessibilityRole="button"
-    accessibilityLabel={count === null ? title : `${title}, ${count} items`}
-    accessibilityState={{ selected }}
-    onPress={onPress}
-    style={[styles.folderRow, { borderBottomColor: colors.outlineVariant }]}
-  >
-    <MaterialIcons
-      name={selected ? 'folder-open' : 'folder'}
-      size={22}
-      color={selected ? colors.primary : colors.onSurfaceVariant}
-    />
-    <View style={styles.folderRowText}>
-      <Text style={[styles.folderRowTitle, { color: colors.onSurface }]} numberOfLines={1}>
-        {title}
-      </Text>
-      {count !== null ? (
-        <Text style={[styles.folderRowCount, { color: colors.onSurfaceVariant }]}>
-          {count} items
+  onToggleBackup?: () => void;
+}> = ({
+  title,
+  count,
+  selected,
+  backupEnabled,
+  backupLocked,
+  colors,
+  onPress,
+  onToggleBackup,
+}) => (
+  <View style={[styles.folderRow, { borderBottomColor: colors.outlineVariant }]}>
+    <Pressable
+      accessibilityRole="button"
+      accessibilityLabel={count === null ? title : `${title}, ${count} items`}
+      accessibilityState={{ selected }}
+      onPress={onPress}
+      style={styles.folderSelect}
+    >
+      <MaterialIcons
+        name={selected ? 'folder-open' : 'folder'}
+        size={22}
+        color={selected ? colors.primary : colors.onSurfaceVariant}
+      />
+      <View style={styles.folderRowText}>
+        <Text style={[styles.folderRowTitle, { color: colors.onSurface }]} numberOfLines={1}>
+          {title}
         </Text>
-      ) : null}
-    </View>
-    {selected ? <MaterialIcons name="check" size={20} color={colors.primary} /> : null}
-  </Pressable>
+        {count !== null ? (
+          <Text style={[styles.folderRowCount, { color: colors.onSurfaceVariant }]}>
+            {count} items
+          </Text>
+        ) : null}
+      </View>
+      {selected ? <MaterialIcons name="check" size={20} color={colors.primary} /> : null}
+    </Pressable>
+    {backupEnabled !== undefined && onToggleBackup ? (
+      <Switch
+        accessibilityLabel={`Back up ${title}`}
+        accessibilityHint={
+          backupLocked
+            ? 'Camera Roll is always included when automatic backup is on.'
+            : `Include ${title} in automatic backup.`
+        }
+        value={backupEnabled}
+        disabled={backupLocked}
+        onValueChange={onToggleBackup}
+        trackColor={{ true: colors.primary, false: colors.outlineVariant }}
+      />
+    ) : null}
+  </View>
 );
 
 const styles = StyleSheet.create({
@@ -848,12 +957,25 @@ const styles = StyleSheet.create({
   folderList: {
     paddingHorizontal: 18,
   },
+  folderBackupHint: {
+    fontSize: 12,
+    lineHeight: 17,
+    paddingHorizontal: 18,
+    paddingBottom: 8,
+  },
   folderRow: {
     flexDirection: 'row',
     alignItems: 'center',
+    justifyContent: 'space-between',
     gap: 14,
     minHeight: 58,
     borderBottomWidth: StyleSheet.hairlineWidth,
+  },
+  folderSelect: {
+    flex: 1,
+    flexDirection: 'row',
+    alignItems: 'center',
+    gap: 14,
   },
   folderRowText: {
     flex: 1,

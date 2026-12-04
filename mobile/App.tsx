@@ -79,7 +79,7 @@ const MainShell: React.FC = () => {
             style={[styles.tabPane, tab !== 'photos' && styles.hiddenPane]}
             pointerEvents={tab === 'photos' ? 'auto' : 'none'}
           >
-            <PhotosScreen onOpenSettings={openSettings} />
+            <PhotosScreen onOpenSettings={openSettings} isActive={tab === 'photos'} />
           </View>
         ) : null}
         {visitedTabs.albums ? (
@@ -95,7 +95,7 @@ const MainShell: React.FC = () => {
             style={[styles.tabPane, tab !== 'device' && styles.hiddenPane]}
             pointerEvents={tab === 'device' ? 'auto' : 'none'}
           >
-            <DeviceGalleryScreen onOpenSettings={openSettings} />
+            <DeviceGalleryScreen onOpenSettings={openSettings} isActive={tab === 'device'} />
           </View>
         ) : null}
         {visitedTabs.search ? (

@@ -240,14 +240,22 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({ visible, onClose }
               <View style={{ flex: 1 }}>
                 <Text style={[styles.rowTitle, { color: colors.onSurface }]}>Auto-backup</Text>
                 <Text style={[styles.rowSub, { color: colors.onSurfaceVariant }]}>
-                  Automatically back up new photos & videos. Turn this off to pause background uploads.
+                  Back up selected device folders, including Camera Roll. Turn this off to stop all
+                  backup jobs.
                 </Text>
               </View>
               <Switch
                 accessibilityLabel="Automatic photo backup"
-                accessibilityHint="Automatically back up new photos and videos. Turn off to pause background uploads."
+                accessibilityHint="Automatically back up selected folders. Turn off to stop all backup jobs."
                 value={backupSettings.enabled}
-                onValueChange={(v) => updateBackupSettings({ enabled: v })}
+                onValueChange={(v) => {
+                  void updateBackupSettings({ enabled: v }).catch((err: unknown) =>
+                    Alert.alert(
+                      'Backup settings',
+                      err instanceof Error ? err.message : 'Could not update backup settings',
+                    ),
+                  );
+                }}
                 trackColor={{ true: colors.primary, false: colors.outlineVariant }}
               />
             </View>
@@ -265,7 +273,14 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({ visible, onClose }
                 accessibilityLabel="Wi-Fi only"
                 accessibilityHint="Pause background uploads when using cellular data."
                 value={backupSettings.wifiOnly}
-                onValueChange={(v) => updateBackupSettings({ wifiOnly: v })}
+                onValueChange={(v) => {
+                  void updateBackupSettings({ wifiOnly: v }).catch((err: unknown) =>
+                    Alert.alert(
+                      'Backup settings',
+                      err instanceof Error ? err.message : 'Could not update backup settings',
+                    ),
+                  );
+                }}
                 trackColor={{ true: colors.primary, false: colors.outlineVariant }}
               />
             </View>
@@ -283,7 +298,14 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({ visible, onClose }
                 accessibilityLabel="Include videos in backup"
                 accessibilityHint="Back up camera roll videos alongside photos."
                 value={backupSettings.includeVideos}
-                onValueChange={(v) => updateBackupSettings({ includeVideos: v })}
+                onValueChange={(v) => {
+                  void updateBackupSettings({ includeVideos: v }).catch((err: unknown) =>
+                    Alert.alert(
+                      'Backup settings',
+                      err instanceof Error ? err.message : 'Could not update backup settings',
+                    ),
+                  );
+                }}
                 trackColor={{ true: colors.primary, false: colors.outlineVariant }}
               />
             </View>
@@ -303,13 +325,25 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({ visible, onClose }
               </View>
               <Pressable
                 onPress={() => triggerBackup(true)}
-                disabled={backupProgress.running}
-                style={[styles.pillBtn, { backgroundColor: colors.primary }]}
+                disabled={!backupSettings.enabled || backupProgress.running}
+                style={[
+                  styles.pillBtn,
+                  {
+                    backgroundColor: backupSettings.enabled ? colors.primary : colors.surfaceHigh,
+                  },
+                ]}
               >
                 {backupProgress.running ? (
                   <ActivityIndicator size="small" color={colors.onPrimary} />
                 ) : (
-                  <Text style={[styles.pillBtnText, { color: colors.onPrimary }]}>Back up now</Text>
+                  <Text
+                    style={[
+                      styles.pillBtnText,
+                      { color: backupSettings.enabled ? colors.onPrimary : colors.onSurfaceVariant },
+                    ]}
+                  >
+                    Back up now
+                  </Text>
                 )}
               </Pressable>
             </View>

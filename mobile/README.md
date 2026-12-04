@@ -18,11 +18,14 @@ A fast, Google Photos-inspired mobile client for self-hosted **Lumina Photos (`l
   - Native video playback via `expo-video` with authenticated `HTTP 206` byte-range streaming.
   - Swipe/tap EXIF inspector (camera, lens, ISO, aperture, shutter speed, focal length, GPS, SHA-256), editable captions, OS share sheet, save-to-device, favorite, album assignment, and trash/restore.
 - **Camera Roll Auto-Backup (SHA-256 Deduplicated)**:
-  - Foreground + periodic background task (`expo-background-task` + `expo-task-manager`) with Wi-Fi-only and include-videos toggles.
-  - Computes local SHA-256 (`expo-crypto`) and checks `POST /api/media/check-hashes` before streaming multipart uploads (`expo-file-system` `UploadTask`), skipping files already on the server.
+  - Camera Roll is selected by default; other device folders can be included individually from the On-Device Gallery folder picker.
+  - A global switch starts or stops all backup jobs; enabled backups page through the full selected folders, using foreground + periodic background tasks (`expo-background-task` + `expo-task-manager`).
+  - Wi-Fi-only and include-videos options are available. SHA-256 checks skip files already on the server before upload.
+- **Photos Tab**:
+  - Shows all local Camera Roll photos and videos with per-item backup status; the existing server library remains available from the Photos tab.
 - **On-Device Gallery**:
   - Browse local photos and videos without a server connection, with device-folder selection and a full-screen viewer.
-  - Per-item cloud badges show whether each local asset is recorded as backed up; the backup toggle is also available directly in the gallery.
+  - Per-item cloud badges show whether each local asset is recorded as backed up; each folder has an independent backup switch.
 - **Library, Albums & Fast Non-AI Metadata Search**:
   - Material Design 3 light & dark themes (System / Light / Dark).
   - Library utilities (**Favorites**, **Videos**, **Trash**) and Albums (create, rename, delete, add/remove items).

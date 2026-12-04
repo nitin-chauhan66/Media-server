@@ -13,6 +13,10 @@ import {
   setBackupSettings,
 } from '../storage/store';
 import type { BackupProgress, MediaItem } from '../types/media';
+import {
+  getDefaultBackupFolderIds,
+  isCameraRollFolder,
+} from '../utils/backupFolders';
 
 export const LUMINA_BACKUP_TASK = 'lumina-camera-roll-backup-v1';
 
@@ -20,6 +24,12 @@ const BATCH_SCAN_LIMIT = 60;
 const MAX_UPLOADS_PER_CYCLE = 25;
 
 let backupInFlight: Promise<BackupProgress> | null = null;
+let backupAbortController: AbortController | null = null;
+
+export async function cancelBackupCycle(): Promise<void> {
+  backupAbortController?.abort();
+  await backupInFlight;
+}
 
 function guessMimeType(filename: string, mediaType: MediaLibrary.MediaType): string {
   const ext = filename.split('.').pop()?.toLowerCase() ?? '';
@@ -54,18 +64,104 @@ export async function computeFileSha256(localUri: string): Promise<string> {
 
 export interface BackupRunOptions {
   forceManual?: boolean;
+  drainRemaining?: boolean;
   onProgress?: (progress: BackupProgress) => void;
   onItemUploaded?: (item: MediaItem) => void;
   signal?: AbortSignal;
+  excludedAssetIds?: Set<string>;
+  scanOffsets?: Map<string, number>;
 }
 
 export async function runBackupCycle(options: BackupRunOptions = {}): Promise<BackupProgress> {
   if (backupInFlight) {
-    return backupInFlight;
+    const activeRun = backupInFlight;
+    if (!options.drainRemaining) return activeRun;
+    return activeRun.then((progress) =>
+      progress.phase === 'done' && progress.hasMore
+        ? runBackupCycle(options)
+        : progress,
+    );
   }
-  const run = runBackupCycleInternal(options).finally(() => {
-    backupInFlight = null;
-  });
+  const controller = new AbortController();
+  const abort = () => controller.abort();
+  if (options.signal?.aborted) {
+    abort();
+  } else {
+    options.signal?.addEventListener('abort', abort, { once: true });
+  }
+  backupAbortController = controller;
+  const excludedAssetIds = options.excludedAssetIds ?? new Set<string>();
+  const scanOffsets = options.scanOffsets ?? new Map<string, number>();
+  const run = runBackupCycleInternal({
+    ...options,
+    excludedAssetIds,
+    scanOffsets,
+    signal: controller.signal,
+  })
+    .then(async (initialProgress) => {
+      let progress = initialProgress;
+      let processed = progress.processed;
+      let uploaded = progress.uploaded;
+      let skipped = progress.skipped;
+
+      while (
+        options.drainRemaining &&
+        progress.hasMore &&
+        progress.phase === 'done' &&
+        !controller.signal.aborted
+      ) {
+        progress = await runBackupCycleInternal({
+          ...options,
+          excludedAssetIds,
+          scanOffsets,
+          signal: controller.signal,
+        });
+        processed += progress.processed;
+        uploaded += progress.uploaded;
+        skipped += progress.skipped;
+      }
+
+      if (!options.drainRemaining) return progress;
+      if (controller.signal.aborted) {
+        return {
+          ...progress,
+          running: false,
+          phase: 'paused' as const,
+          message: 'Backup paused',
+          processed,
+          uploaded,
+          skipped,
+          hasMore: false,
+        };
+      }
+      if (processed > 0 || uploaded > 0 || skipped > 0) {
+        const latestSettings = await getBackupSettings();
+        await setBackupSettings({
+          ...latestSettings,
+          lastBackupAt: new Date().toISOString(),
+          lastUploadedCount: uploaded,
+          lastSkippedCount: skipped,
+        });
+      }
+      return {
+        ...progress,
+        processed,
+        uploaded,
+        skipped,
+        hasMore: false,
+        message:
+          uploaded > 0
+            ? `Backed up ${uploaded} item${uploaded === 1 ? '' : 's'}${
+                skipped > 0 ? ` (${skipped} already on server)` : ''
+              }`
+            : progress.message,
+      };
+    })
+    .finally(() => {
+      options.signal?.removeEventListener('abort', abort);
+      if (backupAbortController === controller) backupAbortController = null;
+      backupInFlight = null;
+    });
   backupInFlight = run;
   return run;
 }
@@ -77,11 +173,11 @@ async function runBackupCycleInternal(options: BackupRunOptions = {}): Promise<B
   };
 
   const settings = await getBackupSettings();
-  if (!settings.enabled && !options.forceManual) {
+  if (!settings.enabled) {
     return emit({
       running: false,
       phase: 'idle',
-      message: 'Auto-backup is disabled',
+      message: 'Backup is disabled',
       processed: 0,
       total: 0,
       uploaded: 0,
@@ -168,34 +264,28 @@ async function runBackupCycleInternal(options: BackupRunOptions = {}): Promise<B
     ? [MediaLibrary.MediaType.IMAGE, MediaLibrary.MediaType.VIDEO]
     : [MediaLibrary.MediaType.IMAGE];
 
-  const assets = await new MediaLibrary.Query()
-    .within(MediaLibrary.AssetField.MEDIA_TYPE, mediaTypes)
-    .orderBy({ key: MediaLibrary.AssetField.CREATION_TIME, ascending: false })
-    .limit(BATCH_SCAN_LIMIT)
-    .exe();
-
   const ledger = await getBackupLedger();
-  const candidates = assets.filter((asset) => !ledger[asset.id]);
-  if (candidates.length === 0) {
-    const done = {
-      ...settings,
-      lastBackupAt: new Date().toISOString(),
-      lastUploadedCount: 0,
-      lastSkippedCount: assets.length,
-    };
-    await setBackupSettings(done);
-    return emit({
-      running: false,
-      phase: 'done',
-      message: 'Everything in recent camera roll is backed up',
-      processed: 0,
-      total: 0,
-      uploaded: 0,
-      skipped: assets.length,
-    });
-  }
-
-  const client = new LuminaClient(serverUrl, token);
+  const folders = await Promise.all(
+    (await MediaLibrary.Album.getAll()).map(async (album) => ({
+      album,
+      id: album.id,
+      title: await album.getTitle(),
+    })),
+  );
+  const defaultIncludedIds = getDefaultBackupFolderIds(folders);
+  const selectedIds = new Set(settings.includedAlbumIds ?? defaultIncludedIds);
+  const selectedFolders = folders
+    .filter(
+      (folder) =>
+        isCameraRollFolder(folder.title) ||
+        selectedIds.has(folder.id),
+    )
+    .sort((a, b) => Number(isCameraRollFolder(b.title)) - Number(isCameraRollFolder(a.title)));
+  const scanTargets: (MediaLibrary.Album | null)[] =
+    folders.length === 0 ? [null] : selectedFolders.map((folder) => folder.album);
+  const scannedIds = new Set<string>();
+  const excludedAssetIds = options.excludedAssetIds ?? new Set<string>();
+  const scanOffsets = options.scanOffsets ?? new Map<string, number>();
   const hashedCandidates: {
     asset: MediaLibrary.Asset;
     filename: string;
@@ -203,51 +293,89 @@ async function runBackupCycleInternal(options: BackupRunOptions = {}): Promise<B
     sha256: string;
     mimeType: string;
   }[] = [];
+  let hasMore = false;
+  let ledgeredCount = 0;
 
-  for (let i = 0; i < candidates.length && hashedCandidates.length < MAX_UPLOADS_PER_CYCLE; i++) {
-    if (options.signal?.aborted) break;
-    const asset = candidates[i];
+  for (const album of scanTargets) {
+    const scanKey = album?.id ?? '__all__';
+    let offset = scanOffsets.get(scanKey) ?? 0;
+    while (hashedCandidates.length < MAX_UPLOADS_PER_CYCLE) {
+      if (options.signal?.aborted) break;
+      const query = new MediaLibrary.Query()
+        .within(MediaLibrary.AssetField.MEDIA_TYPE, mediaTypes)
+        .orderBy({ key: MediaLibrary.AssetField.CREATION_TIME, ascending: false })
+        .offset(offset)
+        .limit(BATCH_SCAN_LIMIT);
+      if (album) query.album(album);
+      const page = await query.exe();
+      let processedInPage = 0;
+      for (const asset of page) {
+        processedInPage += 1;
+        scanOffsets.set(scanKey, offset + processedInPage);
+        if (scannedIds.has(asset.id)) continue;
+        scannedIds.add(asset.id);
+        if (ledger[asset.id]) {
+          ledgeredCount += 1;
+          continue;
+        }
+        if (excludedAssetIds.has(asset.id)) continue;
+        excludedAssetIds.add(asset.id);
 
-    try {
-      const info = await asset.getInfo();
-      const filename = info.filename || `media_${i}`;
-      emit({
-        running: true,
-        phase: 'hashing',
-        message: `Checking ${filename}...`,
-        processed: i,
-        total: candidates.length,
-        uploaded: 0,
-        skipped: 0,
-        currentFile: filename,
-      });
+        try {
+          const info = await asset.getInfo();
+          const filename = info.filename || `media_${scannedIds.size}`;
+          emit({
+            running: true,
+            phase: 'hashing',
+            message: `Checking ${filename}...`,
+            processed: hashedCandidates.length,
+            total: MAX_UPLOADS_PER_CYCLE,
+            uploaded: 0,
+            skipped: 0,
+            currentFile: filename,
+          });
 
-      const localUri = info.uri;
-      if (!localUri || (!localUri.startsWith('file://') && !localUri.startsWith('content://'))) {
-        continue;
+          const localUri = info.uri;
+          if (!localUri || (!localUri.startsWith('file://') && !localUri.startsWith('content://'))) {
+            continue;
+          }
+          const ext = filename.split('.').pop()?.toLowerCase() ?? '';
+          const supported = [
+            'jpg', 'jpeg', 'png', 'webp', 'gif', 'bmp', 'tif', 'tiff',
+            'mp4', 'mov', 'mkv', 'webm', 'avi', 'm4v',
+          ];
+          if (!supported.includes(ext)) continue;
+
+          const sha256 = await computeFileSha256(localUri);
+          hashedCandidates.push({
+            asset,
+            filename,
+            localUri,
+            sha256,
+            mimeType: guessMimeType(filename, info.mediaType),
+          });
+        } catch {
+          // Skip unreadable/iCloud-offloaded assets and continue scanning later items.
+        }
+
+        if (hashedCandidates.length >= MAX_UPLOADS_PER_CYCLE) {
+          hasMore = true;
+          break;
+        }
       }
-      const ext = filename.split('.').pop()?.toLowerCase() ?? '';
-      const supported = ['jpg', 'jpeg', 'png', 'webp', 'gif', 'bmp', 'tif', 'tiff', 'mp4', 'mov', 'mkv', 'webm', 'avi', 'm4v'];
-      if (!supported.includes(ext)) continue;
-
-      const sha256 = await computeFileSha256(localUri);
-      hashedCandidates.push({
-        asset,
-        filename,
-        localUri,
-        sha256,
-        mimeType: guessMimeType(filename, info.mediaType),
-      });
-    } catch {
-      // Skip unreadable/iCloud-offloaded asset without breaking cycle
+      if (hashedCandidates.length >= MAX_UPLOADS_PER_CYCLE) break;
+      offset += page.length;
+      scanOffsets.set(scanKey, offset);
+      if (page.length < BATCH_SCAN_LIMIT) break;
     }
+    if (options.signal?.aborted || hashedCandidates.length >= MAX_UPLOADS_PER_CYCLE) break;
   }
 
-  if (hashedCandidates.length === 0) {
+  if (options.signal?.aborted) {
     return emit({
       running: false,
-      phase: 'done',
-      message: 'No new compatible photos or videos to back up',
+      phase: 'paused',
+      message: 'Backup paused',
       processed: 0,
       total: 0,
       uploaded: 0,
@@ -255,6 +383,28 @@ async function runBackupCycleInternal(options: BackupRunOptions = {}): Promise<B
     });
   }
 
+  if (hashedCandidates.length === 0) {
+    const latestSettings = await getBackupSettings();
+    const done = {
+      ...latestSettings,
+      lastBackupAt: new Date().toISOString(),
+      lastUploadedCount: 0,
+      lastSkippedCount: ledgeredCount,
+    };
+    await setBackupSettings(done);
+    return emit({
+      running: false,
+      phase: 'done',
+      message: 'No new compatible photos or videos to back up',
+      processed: 0,
+      total: 0,
+      uploaded: 0,
+      skipped: ledgeredCount,
+      hasMore: false,
+    });
+  }
+
+  const client = new LuminaClient(serverUrl, token);
   const existingHashes = new Set(
     await client.checkHashes(hashedCandidates.map((c) => c.sha256)),
   );
@@ -283,6 +433,7 @@ async function runBackupCycleInternal(options: BackupRunOptions = {}): Promise<B
       total: hashedCandidates.length,
       uploaded,
       skipped,
+      hasMore,
       currentFile: entry.filename,
     });
 
@@ -305,9 +456,23 @@ async function runBackupCycleInternal(options: BackupRunOptions = {}): Promise<B
     }
   }
 
+  if (options.signal?.aborted) {
+    return emit({
+      running: false,
+      phase: 'paused',
+      message: 'Backup paused',
+      processed: hashedCandidates.length,
+      total: hashedCandidates.length,
+      uploaded,
+      skipped,
+      hasMore,
+    });
+  }
+
   await setBackupLedger(ledger);
+  const latestSettings = await getBackupSettings();
   await setBackupSettings({
-    ...settings,
+    ...latestSettings,
     lastBackupAt: nowIso,
     lastUploadedCount: uploaded,
     lastSkippedCount: skipped,
@@ -324,6 +489,7 @@ async function runBackupCycleInternal(options: BackupRunOptions = {}): Promise<B
     total: hashedCandidates.length,
     uploaded,
     skipped,
+    hasMore,
   });
 }
 
