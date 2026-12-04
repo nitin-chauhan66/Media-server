@@ -2,7 +2,11 @@ import * as ImagePicker from 'expo-image-picker';
 import React, { createContext, useCallback, useContext, useEffect, useMemo, useRef, useState } from 'react';
 import { AppState, type AppStateStatus, useColorScheme } from 'react-native';
 import { ApiError, LuminaClient, normalizeServerUrl } from '../api/client';
-import { runBackupCycle, syncBackgroundBackupRegistration } from '../services/backup';
+import {
+  cancelBackupCycle,
+  runBackupCycle,
+  syncBackgroundBackupRegistration,
+} from '../services/backup';
 import {
   clearSessionCaches,
   DEFAULT_BACKUP_SETTINGS,
@@ -190,6 +194,40 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
     }
   }, []);
 
+  const runBackup = useCallback(
+    async (forceManual = false) => {
+      try {
+        const res = await runBackupCycle({
+          forceManual,
+          drainRemaining: true,
+          onProgress: setBackupProgress,
+          onItemUploaded: (item) => {
+            const next = mergeDeltaMedia(allMediaRef.current, [item], []);
+            commitMedia(next);
+          },
+        });
+        const latest = await getBackupSettings();
+        backupSettingsRef.current = latest;
+        setBackupSettingsState(latest);
+        setBackupProgress(res);
+        return res;
+      } catch (err) {
+        const progress: BackupProgress = {
+          running: false,
+          phase: 'error',
+          message: err instanceof Error ? err.message : 'Backup failed',
+          processed: 0,
+          total: 0,
+          uploaded: 0,
+          skipped: 0,
+        };
+        setBackupProgress(progress);
+        return progress;
+      }
+    },
+    [commitMedia],
+  );
+
   const colors = useMemo(() => {
     const useDark =
       themePref === 'dark' || (themePref === 'system' && systemScheme === 'dark');
@@ -221,6 +259,7 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
   }, [allMedia]);
 
   const signOut = useCallback(async () => {
+    await cancelBackupCycle();
     await clientRef.current.logout();
     clientRef.current.setToken(null);
     await clearSessionCaches();
@@ -381,6 +420,7 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
             await setCachedUser(freshUser);
             await refreshLibrary(cacheTruncated);
             await syncBackgroundBackupRegistration(bSettings.enabled);
+            if (bSettings.enabled) await runBackup(false);
           } catch (err) {
             if (err instanceof ApiError && err.status === 401) {
               await signOut();
@@ -397,7 +437,7 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
     return () => {
       mounted = false;
     };
-  }, [refreshLibrary, signOut]);
+  }, [refreshLibrary, runBackup, signOut]);
 
   // Foreground delta sync & optional backup on app resume
   useEffect(() => {
@@ -405,25 +445,12 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
       if (nextState === 'active' && user && clientRef.current.getToken()) {
         refreshLibrary(false);
         if (backupSettings.enabled) {
-          runBackupCycle({
-            forceManual: false,
-            onProgress: setBackupProgress,
-            onItemUploaded: (item) => {
-              const next = mergeDeltaMedia(allMediaRef.current, [item], []);
-              commitMedia(next);
-            },
-          })
-            .then(async () => {
-              const latest = await getBackupSettings();
-              backupSettingsRef.current = latest;
-              setBackupSettingsState(latest);
-            })
-            .catch(() => {});
+          void runBackup(false);
         }
       }
     });
     return () => sub.remove();
-  }, [user, backupSettings.enabled, refreshLibrary, commitMedia]);
+  }, [user, backupSettings.enabled, refreshLibrary, runBackup]);
 
   const connectAndSignIn = useCallback(
     async ({
@@ -457,8 +484,9 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
       await refreshLibrary(true);
       const bSettings = await getBackupSettings();
       await syncBackgroundBackupRegistration(bSettings.enabled);
+      if (bSettings.enabled) await runBackup(false);
     },
-    [refreshLibrary],
+    [refreshLibrary, runBackup],
   );
 
   const updateServerUrl = useCallback(
@@ -749,32 +777,27 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
     return { uploaded, failed };
   }, [commitMedia, signOut]);
 
-  const updateBackupSettings = useCallback(async (patch: Partial<BackupSettings>) => {
-    const next = { ...backupSettingsRef.current, ...patch };
-    backupSettingsRef.current = next;
-    setBackupSettingsState(next);
-    await setBackupSettings(next);
-    if (patch.enabled !== undefined) {
-      await syncBackgroundBackupRegistration(next.enabled);
-    }
-  }, []);
-
   const triggerBackup = useCallback(
-    async (forceManual = true) => {
-      const res = await runBackupCycle({
-        forceManual,
-        onProgress: setBackupProgress,
-        onItemUploaded: (item) => {
-          const next = mergeDeltaMedia(allMediaRef.current, [item], []);
-          commitMedia(next);
-        },
-      });
-      const latest = await getBackupSettings();
-      backupSettingsRef.current = latest;
-      setBackupSettingsState(latest);
-      return res;
+    (forceManual = true) => runBackup(forceManual),
+    [runBackup],
+  );
+
+  const updateBackupSettings = useCallback(
+    async (patch: Partial<BackupSettings>) => {
+      const next = { ...backupSettingsRef.current, ...patch };
+      backupSettingsRef.current = next;
+      setBackupSettingsState(next);
+      const cancellation = cancelBackupCycle();
+      await setBackupSettings(next);
+      if (patch.enabled !== undefined) {
+        await syncBackgroundBackupRegistration(next.enabled);
+      }
+      await cancellation;
+      if (next.enabled) {
+        await runBackup(false);
+      }
     },
-    [commitMedia],
+    [runBackup],
   );
 
   const themeValue = useMemo<ThemeContextValue>(

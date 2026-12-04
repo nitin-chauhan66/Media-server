@@ -30,6 +30,7 @@ export const DEFAULT_BACKUP_SETTINGS: BackupSettings = {
   enabled: false,
   wifiOnly: true,
   includeVideos: true,
+  includedAlbumIds: null,
   lastBackupAt: null,
   lastUploadedCount: 0,
   lastSkippedCount: 0,

@@ -1,7 +1,14 @@
 import { MaterialIcons } from '@expo/vector-icons';
 import { File, Paths } from 'expo-file-system';
+import * as Haptics from 'expo-haptics';
 import { Image } from 'expo-image';
 import * as MediaLibrary from 'expo-media-library';
+import {
+  type Asset,
+  type AssetInfo,
+  type Location,
+  MediaType,
+} from 'expo-media-library';
 import * as Sharing from 'expo-sharing';
 import { useVideoPlayer, VideoView } from 'expo-video';
 import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
@@ -13,8 +20,8 @@ import {
   Modal,
   type NativeScrollEvent,
   type NativeSyntheticEvent,
-  Pressable,
   Platform,
+  Pressable,
   ScrollView,
   StyleSheet,
   Text,
@@ -32,30 +39,56 @@ import Animated, {
   withTiming,
 } from 'react-native-reanimated';
 import { useSafeAreaInsets } from 'react-native-safe-area-context';
-import { useAppActions, useAppAuth, useTheme } from '../context/AppContext';
+import {
+  useAppActions,
+  useAppAuth,
+  useLibrary,
+  useTheme,
+  useTransferStatus,
+} from '../context/AppContext';
+import type { BackupLedgerEntry } from '../storage/store';
 import type { LuminaColors } from '../theme/tokens';
 import type { MediaItem } from '../types/media';
-import { formatBytes, formatFullDateTime } from '../utils/format';
+import { formatBytes, formatDuration, formatFullDateTime } from '../utils/format';
 import { AlbumPickerModal } from './AlbumPickerModal';
 
 interface MediaViewerModalProps {
   visible: boolean;
-  items: MediaItem[];
+  items?: MediaItem[];
+  deviceAssets?: Asset[];
+  ledger?: Record<string, BackupLedgerEntry>;
   initialIndex: number;
   onIndexChange: (index: number) => void;
+  onAssetDeleted?: (assetId: string) => void;
   onClose: () => void;
 }
 
-const viewerKeyExtractor = (item: MediaItem) => item.id;
+type ViewerEntry =
+  | { source: 'cloud'; id: string; item: MediaItem }
+  | { source: 'device'; id: string; asset: Asset };
+
+interface DeviceAssetDetails {
+  info: AssetInfo;
+  exif: Record<string, unknown> | null;
+  location: Location | null;
+  isFavorite: boolean;
+}
+
+const viewerKeyExtractor = (entry: ViewerEntry) => entry.id;
 
 interface PhotoSlideProps {
-  sha256: string;
   isActive: boolean;
   screenW: number;
   screenH: number;
-  previewUrl: string;
-  originalUrl: string;
-  authHeaders: Record<string, string>;
+  previewUri: string | null;
+  originalUri: string | null;
+  headers?: Record<string, string>;
+  cacheKeyPreview?: string;
+  cacheKeyOriginal?: string;
+  loading?: boolean;
+  error?: string | null;
+  retryAsset?: Asset;
+  onRetry?: (asset: Asset) => void;
   onSingleTap: () => void;
   onZoomChange: (zoomed: boolean) => void;
   onDismiss: () => void;
@@ -63,13 +96,18 @@ interface PhotoSlideProps {
 }
 
 const PhotoSlide = React.memo<PhotoSlideProps>(function PhotoSlide({
-  sha256,
   isActive,
   screenW,
   screenH,
-  previewUrl,
-  originalUrl,
-  authHeaders,
+  previewUri,
+  originalUri,
+  headers,
+  cacheKeyPreview,
+  cacheKeyOriginal,
+  loading,
+  error,
+  retryAsset,
+  onRetry,
   onSingleTap,
   onZoomChange,
   onDismiss,
@@ -213,23 +251,61 @@ const PhotoSlide = React.memo<PhotoSlideProps>(function PhotoSlide({
 
   const slideDims = useMemo(() => ({ width: screenW, height: screenH }), [screenW, screenH]);
 
-  const imageSource = useMemo(
-    () => ({
-      uri: isActive ? originalUrl : previewUrl,
-      headers: authHeaders,
-      cacheKey: isActive ? `${sha256}-orig` : `${sha256}-lg`,
-    }),
-    [isActive, originalUrl, previewUrl, authHeaders, sha256],
-  );
+  const imageSource = useMemo(() => {
+    const uri = isActive ? originalUri : previewUri;
+    if (!uri) return null;
+    return {
+      uri,
+      ...(headers ? { headers } : {}),
+      ...(cacheKeyOriginal || cacheKeyPreview
+        ? { cacheKey: isActive ? cacheKeyOriginal : cacheKeyPreview }
+        : {}),
+    };
+  }, [isActive, originalUri, previewUri, headers, cacheKeyOriginal, cacheKeyPreview]);
 
-  const placeholderSource = useMemo(
-    () => ({
-      uri: previewUrl,
-      headers: authHeaders,
-      cacheKey: `${sha256}-lg`,
-    }),
-    [previewUrl, authHeaders, sha256],
-  );
+  const placeholderSource = useMemo(() => {
+    if (!previewUri) return undefined;
+    return {
+      uri: previewUri,
+      ...(headers ? { headers } : {}),
+      ...(cacheKeyPreview ? { cacheKey: cacheKeyPreview } : {}),
+    };
+  }, [previewUri, headers, cacheKeyPreview]);
+
+  const handleRetry = useCallback(() => {
+    if (retryAsset && onRetry) {
+      onRetry(retryAsset);
+    }
+  }, [retryAsset, onRetry]);
+
+  if (error) {
+    return (
+      <Pressable onPress={onSingleTap} style={[styles.slide, slideDims]}>
+        <View style={styles.fallbackBox}>
+          <MaterialIcons name="error-outline" size={48} color="#ffffff" />
+          <Text style={styles.fallbackText}>{error}</Text>
+          {retryAsset && onRetry ? (
+            <Pressable
+              accessibilityRole="button"
+              accessibilityLabel="Retry opening media"
+              onPress={handleRetry}
+              style={styles.retryBtn}
+            >
+              <Text style={styles.retryText}>Try again</Text>
+            </Pressable>
+          ) : null}
+        </View>
+      </Pressable>
+    );
+  }
+
+  if (loading || !imageSource) {
+    return (
+      <Pressable onPress={onSingleTap} style={[styles.slide, slideDims]}>
+        <ActivityIndicator size="large" color="#ffffff" />
+      </Pressable>
+    );
+  }
 
   return (
     <View style={[styles.slide, slideDims]}>
@@ -251,40 +327,40 @@ const PhotoSlide = React.memo<PhotoSlideProps>(function PhotoSlide({
 });
 
 interface VideoSlideProps {
-  sha256: string;
   isActive: boolean;
   screenW: number;
   screenH: number;
-  videoUrl: string;
-  posterUrl: string;
-  authHeaders: Record<string, string>;
+  videoUri: string | null;
+  posterUri?: string | null;
+  headers?: Record<string, string>;
+  cacheKeyPoster?: string;
   onSingleTap: () => void;
   onDismiss: () => void;
   backdropOpacity: SharedValue<number>;
 }
 
 const VideoSlide = React.memo<VideoSlideProps>(function VideoSlide({
-  sha256,
   isActive,
   screenW,
   screenH,
-  videoUrl,
-  posterUrl,
-  authHeaders,
+  videoUri,
+  posterUri,
+  headers,
+  cacheKeyPoster,
   onSingleTap,
   onDismiss,
   backdropOpacity,
 }) {
   const dismissY = useSharedValue(0);
 
-  const playerSource = useMemo(
-    () => (isActive ? { uri: videoUrl, headers: authHeaders } : null),
-    [isActive, videoUrl, authHeaders],
-  );
+  const playerSource = useMemo(() => {
+    if (!isActive || !videoUri) return null;
+    return headers ? { uri: videoUri, headers } : { uri: videoUri };
+  }, [isActive, videoUri, headers]);
 
   const player = useVideoPlayer(playerSource, (p) => {
     p.loop = false;
-    if (isActive) {
+    if (isActive && videoUri) {
       p.play();
     }
   });
@@ -294,7 +370,7 @@ const VideoSlide = React.memo<VideoSlideProps>(function VideoSlide({
       dismissY.set(0);
     }
     try {
-      if (isActive) {
+      if (isActive && videoUri) {
         player.play();
       } else {
         player.pause();
@@ -302,7 +378,7 @@ const VideoSlide = React.memo<VideoSlideProps>(function VideoSlide({
     } catch {
       // Ignore if released
     }
-  }, [isActive, player, dismissY]);
+  }, [isActive, videoUri, player, dismissY]);
 
   const dismissPan = useMemo(
     () =>
@@ -342,24 +418,26 @@ const VideoSlide = React.memo<VideoSlideProps>(function VideoSlide({
     () => ({ width: screenW, height: screenH * 0.78 }),
     [screenW, screenH],
   );
-  const posterSource = useMemo(
-    () => ({
-      uri: posterUrl,
-      headers: authHeaders,
-      cacheKey: `${sha256}-lg`,
-    }),
-    [posterUrl, authHeaders, sha256],
-  );
+  const posterSource = useMemo(() => {
+    if (!posterUri) return null;
+    return {
+      uri: posterUri,
+      ...(headers ? { headers } : {}),
+      ...(cacheKeyPoster ? { cacheKey: cacheKeyPoster } : {}),
+    };
+  }, [posterUri, headers, cacheKeyPoster]);
 
-  if (!isActive) {
+  if (!isActive || !videoUri) {
     return (
       <Pressable onPress={onSingleTap} style={[styles.slide, slideDims]}>
-        <Image
-          source={posterSource}
-          style={slideDims}
-          contentFit="contain"
-          cachePolicy="memory-disk"
-        />
+        {posterSource ? (
+          <Image
+            source={posterSource}
+            style={slideDims}
+            contentFit="contain"
+            cachePolicy="memory-disk"
+          />
+        ) : null}
         <View style={styles.videoPlayOverlay}>
           <MaterialIcons name="play-circle-outline" size={64} color="#ffffff" />
         </View>
@@ -382,20 +460,72 @@ const VideoSlide = React.memo<VideoSlideProps>(function VideoSlide({
   );
 });
 
+function formatDeviceExifSummary(exif: Record<string, unknown> | null): {
+  cameraTitle: string | null;
+  cameraSpecs: string;
+} {
+  if (!exif) return { cameraTitle: null, cameraSpecs: '' };
+  const make = typeof exif.Make === 'string' ? exif.Make.trim() : '';
+  const model = typeof exif.Model === 'string' ? exif.Model.trim() : '';
+  const cameraTitle = [make, model].filter(Boolean).join(' ') || null;
+  if (!cameraTitle) return { cameraTitle: null, cameraSpecs: '' };
+
+  const lens = typeof exif.LensModel === 'string' ? exif.LensModel.trim() : null;
+  const fNumber =
+    typeof exif.FNumber === 'number'
+      ? `f/${exif.FNumber}`
+      : typeof exif.ApertureValue === 'number'
+        ? `f/${exif.ApertureValue.toFixed(1)}`
+        : null;
+  const exposure =
+    typeof exif.ExposureTime === 'number' && exif.ExposureTime > 0
+      ? exif.ExposureTime < 1
+        ? `1/${Math.round(1 / exif.ExposureTime)}s`
+        : `${exif.ExposureTime.toFixed(1)}s`
+      : null;
+  const focal = typeof exif.FocalLength === 'number' ? `${Math.round(exif.FocalLength)}mm` : null;
+  const isoRaw = Array.isArray(exif.ISOSpeedRatings)
+    ? exif.ISOSpeedRatings[0]
+    : exif.ISOSpeedRatings;
+  const iso = typeof isoRaw === 'number' ? `ISO ${isoRaw}` : null;
+
+  const cameraSpecs =
+    [lens, fNumber, exposure, focal, iso].filter(Boolean).join('  •  ') || 'Camera EXIF';
+  return { cameraTitle, cameraSpecs };
+}
+
 export const MediaViewerModal: React.FC<MediaViewerModalProps> = ({
   visible,
   items,
+  deviceAssets,
+  ledger,
   initialIndex,
   onIndexChange,
+  onAssetDeleted,
   onClose,
 }) => {
   const { colors } = useTheme();
   const { client } = useAppAuth();
-  const { toggleFavorite, batchTrash, deleteMediaPermanently, updateCaption } = useAppActions();
+  const { activeMedia } = useLibrary();
+  const { backupProgress } = useTransferStatus();
+  const {
+    toggleFavorite,
+    batchTrash,
+    deleteMediaPermanently,
+    updateCaption,
+    triggerBackup,
+  } = useAppActions();
   const insets = useSafeAreaInsets();
   const { width: screenW, height: screenH } = useWindowDimensions();
-  const listRef = useRef<FlatList<MediaItem>>(null);
+  const listRef = useRef<FlatList<ViewerEntry>>(null);
   const lastTempFileRef = useRef<File | null>(null);
+
+  const entries = useMemo<ViewerEntry[]>(() => {
+    if (deviceAssets) {
+      return deviceAssets.map((asset) => ({ source: 'device', id: asset.id, asset }));
+    }
+    return (items ?? []).map((item) => ({ source: 'cloud', id: item.id, item }));
+  }, [deviceAssets, items]);
 
   const cleanupLastTempFile = useCallback(() => {
     const prev = lastTempFileRef.current;
@@ -416,7 +546,7 @@ export const MediaViewerModal: React.FC<MediaViewerModalProps> = ({
     return cleanupLastTempFile;
   }, [visible, cleanupLastTempFile]);
 
-  const currentIndex = Math.max(0, Math.min(initialIndex, Math.max(items.length - 1, 0)));
+  const currentIndex = Math.max(0, Math.min(initialIndex, Math.max(entries.length - 1, 0)));
   const [chromeVisible, setChromeVisible] = useState(true);
   const [isZoomed, setIsZoomed] = useState(false);
   const [infoOpen, setInfoOpen] = useState(false);
@@ -427,16 +557,112 @@ export const MediaViewerModal: React.FC<MediaViewerModalProps> = ({
     value: string;
   } | null>(null);
 
+  // Device asset metadata cache
+  const [deviceDetailsById, setDeviceDetailsById] = useState<Record<string, DeviceAssetDetails>>(
+    {},
+  );
+  const [deviceLoadingById, setDeviceLoadingById] = useState<Record<string, boolean>>({});
+  const [deviceErrorById, setDeviceErrorById] = useState<Record<string, string>>({});
+
   const backdropOpacity = useSharedValue(1);
   const backdropStyle = useAnimatedStyle(() => ({
     opacity: backdropOpacity.get(),
   }));
 
-  const currentItem = items[currentIndex] ?? null;
+  useEffect(() => {
+    if (visible) {
+      backdropOpacity.set(1);
+    } else {
+      setInfoOpen(false);
+      setAlbumPickerOpen(false);
+      setIsZoomed(false);
+      setChromeVisible(true);
+    }
+  }, [visible, backdropOpacity]);
+
+  const loadDeviceAssetDetails = useCallback(async (asset: Asset) => {
+    setDeviceLoadingById((prev) => ({ ...prev, [asset.id]: true }));
+    setDeviceErrorById((prev) => {
+      if (!prev[asset.id]) return prev;
+      const next = { ...prev };
+      delete next[asset.id];
+      return next;
+    });
+
+    try {
+      const [info, isFavorite, location, exif] = await Promise.all([
+        asset.getInfo(),
+        asset.getFavorite().catch(() => null),
+        asset.getLocation().catch(() => null),
+        asset.getExif().catch(() => null),
+      ]);
+      setDeviceDetailsById((prev) => ({
+        ...prev,
+        [asset.id]: {
+          info,
+          exif,
+          location,
+          isFavorite: typeof isFavorite === 'boolean' ? isFavorite : Boolean(info.isFavorite),
+        },
+      }));
+    } catch (err) {
+      setDeviceErrorById((prev) => ({
+        ...prev,
+        [asset.id]: err instanceof Error ? err.message : 'Could not open this item',
+      }));
+    } finally {
+      setDeviceLoadingById((prev) => ({ ...prev, [asset.id]: false }));
+    }
+  }, []);
+
+  useEffect(() => {
+    if (!visible || entries.length === 0) return;
+    const indicesToLoad = [currentIndex - 1, currentIndex, currentIndex + 1].filter(
+      (idx) => idx >= 0 && idx < entries.length,
+    );
+    for (const idx of indicesToLoad) {
+      const entry = entries[idx];
+      if (
+        entry?.source === 'device' &&
+        !deviceDetailsById[entry.id] &&
+        !deviceLoadingById[entry.id]
+      ) {
+        void loadDeviceAssetDetails(entry.asset);
+      }
+    }
+  }, [
+    visible,
+    currentIndex,
+    entries,
+    deviceDetailsById,
+    deviceLoadingById,
+    loadDeviceAssetDetails,
+  ]);
+
+  const currentEntry = entries[currentIndex] ?? null;
+  const currentCloudItem = currentEntry?.source === 'cloud' ? currentEntry.item : null;
+  const currentDeviceAsset = currentEntry?.source === 'device' ? currentEntry.asset : null;
+  const currentDeviceDetails = currentDeviceAsset
+    ? deviceDetailsById[currentDeviceAsset.id] ?? null
+    : null;
+  const currentLedger = currentDeviceAsset ? ledger?.[currentDeviceAsset.id] : undefined;
+
+  const syncedServerMediaItem = useMemo(() => {
+    if (currentCloudItem) return currentCloudItem;
+    if (!currentLedger?.serverMediaId) return null;
+    return activeMedia.find((m) => m.id === currentLedger.serverMediaId) ?? null;
+  }, [currentCloudItem, currentLedger?.serverMediaId, activeMedia]);
+
+  const albumTargetMediaId = currentCloudItem
+    ? !currentCloudItem.is_trashed
+      ? currentCloudItem.id
+      : null
+    : currentLedger?.serverMediaId ?? null;
+
   const captionDraft =
-    currentItem && captionDraftState?.itemId === currentItem.id
+    currentCloudItem && captionDraftState?.itemId === currentCloudItem.id
       ? captionDraftState.value
-      : currentItem?.caption ?? '';
+      : currentCloudItem?.caption ?? '';
 
   const authHeaders = useMemo(() => client.getAuthHeaders(), [client]);
 
@@ -461,25 +687,30 @@ export const MediaViewerModal: React.FC<MediaViewerModalProps> = ({
   );
 
   const handleShare = useCallback(async () => {
-    if (!currentItem || busyAction) return;
+    if (!currentEntry || busyAction) return;
     setBusyAction('Sharing...');
     try {
-      const downloaded = await handleDownloadToTemp(currentItem);
       const available = await Sharing.isAvailableAsync();
-      if (available) {
-        await Sharing.shareAsync(downloaded.uri, { mimeType: currentItem.mime_type });
-      } else {
+      if (!available) {
         Alert.alert('Sharing unavailable', 'System share sheet is not available on this device.');
+        return;
+      }
+      if (currentEntry.source === 'cloud') {
+        const downloaded = await handleDownloadToTemp(currentEntry.item);
+        await Sharing.shareAsync(downloaded.uri, { mimeType: currentEntry.item.mime_type });
+      } else {
+        const info = currentDeviceDetails?.info ?? (await currentEntry.asset.getInfo());
+        await Sharing.shareAsync(info.uri);
       }
     } catch (err) {
       Alert.alert('Share failed', err instanceof Error ? err.message : 'Unable to share file');
     } finally {
       setBusyAction(null);
     }
-  }, [currentItem, busyAction, handleDownloadToTemp]);
+  }, [currentEntry, currentDeviceDetails, busyAction, handleDownloadToTemp]);
 
   const handleSaveToDevice = useCallback(async () => {
-    if (!currentItem || busyAction) return;
+    if (!currentCloudItem || busyAction) return;
     setBusyAction('Saving...');
     try {
       const perm = await MediaLibrary.requestPermissionsAsync();
@@ -487,10 +718,10 @@ export const MediaViewerModal: React.FC<MediaViewerModalProps> = ({
         Alert.alert('Permission needed', 'Allow photo library access to save files to your device.');
         return;
       }
-      const downloaded = await handleDownloadToTemp(currentItem);
+      const downloaded = await handleDownloadToTemp(currentCloudItem);
       try {
         await MediaLibrary.Asset.create(downloaded.uri);
-        Alert.alert('Saved', `${currentItem.filename} saved to your device library.`);
+        Alert.alert('Saved', `${currentCloudItem.filename} saved to your device library.`);
       } finally {
         cleanupLastTempFile();
       }
@@ -499,50 +730,137 @@ export const MediaViewerModal: React.FC<MediaViewerModalProps> = ({
     } finally {
       setBusyAction(null);
     }
-  }, [currentItem, busyAction, handleDownloadToTemp, cleanupLastTempFile]);
+  }, [currentCloudItem, busyAction, handleDownloadToTemp, cleanupLastTempFile]);
+
+  const handleBackupNow = useCallback(async () => {
+    if (backupProgress.running || busyAction) return;
+    setBusyAction('Backing up...');
+    try {
+      await triggerBackup(true);
+    } catch (err) {
+      Alert.alert('Backup failed', err instanceof Error ? err.message : 'Unable to run backup');
+    } finally {
+      setBusyAction(null);
+    }
+  }, [backupProgress.running, busyAction, triggerBackup]);
 
   const handleTrashOrRestore = useCallback(async () => {
-    if (!currentItem) return;
-    const nextTrashed = !currentItem.is_trashed;
-    await batchTrash([currentItem.id], nextTrashed);
-    if (items.length <= 1) {
+    if (!currentCloudItem) return;
+    const nextTrashed = !currentCloudItem.is_trashed;
+    await batchTrash([currentCloudItem.id], nextTrashed);
+    if (entries.length <= 1) {
       onClose();
     }
-  }, [currentItem, batchTrash, items.length, onClose]);
+  }, [currentCloudItem, batchTrash, entries.length, onClose]);
 
   const handleDeleteForever = useCallback(() => {
-    if (!currentItem) return;
+    if (!currentCloudItem) return;
     Alert.alert(
       'Delete permanently?',
-      `This will permanently delete "${currentItem.filename}" from the server.`,
+      `This will permanently delete "${currentCloudItem.filename}" from the server.`,
       [
         { text: 'Cancel', style: 'cancel' },
         {
           text: 'Delete',
           style: 'destructive',
           onPress: async () => {
-            await deleteMediaPermanently(currentItem.id);
-            if (items.length <= 1) {
+            await deleteMediaPermanently(currentCloudItem.id);
+            if (entries.length <= 1) {
               onClose();
             }
           },
         },
       ],
     );
-  }, [currentItem, deleteMediaPermanently, items.length, onClose]);
+  }, [currentCloudItem, deleteMediaPermanently, entries.length, onClose]);
+
+  const handleDeleteFromDevice = useCallback(() => {
+    if (!currentDeviceAsset || busyAction) return;
+    const filename = currentDeviceDetails?.info.filename ?? 'this item';
+    Alert.alert(
+      'Delete from device?',
+      `This will delete "${filename}" from your device library.`,
+      [
+        { text: 'Cancel', style: 'cancel' },
+        {
+          text: 'Delete',
+          style: 'destructive',
+          onPress: async () => {
+            setBusyAction('Deleting...');
+            try {
+              await currentDeviceAsset.delete();
+              const deletedId = currentDeviceAsset.id;
+              onAssetDeleted?.(deletedId);
+              if (entries.length <= 1) {
+                onClose();
+              }
+            } catch (err) {
+              Alert.alert(
+                'Delete failed',
+                err instanceof Error ? err.message : 'Could not delete this item from device',
+              );
+            } finally {
+              setBusyAction(null);
+            }
+          },
+        },
+      ],
+    );
+  }, [
+    currentDeviceAsset,
+    currentDeviceDetails,
+    busyAction,
+    onAssetDeleted,
+    entries.length,
+    onClose,
+  ]);
 
   const handleSaveCaption = useCallback(async () => {
-    if (!currentItem) return;
+    if (!currentCloudItem) return;
     setBusyAction('Saving caption...');
     try {
-      await updateCaption(currentItem.id, captionDraft);
+      await updateCaption(currentCloudItem.id, captionDraft);
     } finally {
       setBusyAction(null);
     }
-  }, [currentItem, updateCaption, captionDraft]);
+  }, [currentCloudItem, updateCaption, captionDraft]);
+
+  const handleToggleFav = useCallback(async () => {
+    if (!currentEntry || busyAction) return;
+    Haptics.selectionAsync().catch(() => {});
+    if (currentEntry.source === 'cloud') {
+      await toggleFavorite(currentEntry.item);
+      return;
+    }
+
+    const asset = currentEntry.asset;
+    const prevFav = currentDeviceDetails?.isFavorite ?? false;
+    const nextFav = !prevFav;
+    setDeviceDetailsById((prev) => {
+      const existing = prev[asset.id];
+      if (!existing) return prev;
+      return { ...prev, [asset.id]: { ...existing, isFavorite: nextFav } };
+    });
+    try {
+      await asset.setFavorite(nextFav);
+      if (syncedServerMediaItem && syncedServerMediaItem.is_favorite !== nextFav) {
+        await toggleFavorite(syncedServerMediaItem);
+      }
+    } catch (err) {
+      setDeviceDetailsById((prev) => {
+        const existing = prev[asset.id];
+        if (!existing) return prev;
+        return { ...prev, [asset.id]: { ...existing, isFavorite: prevFav } };
+      });
+      Alert.alert(
+        'Favorite failed',
+        err instanceof Error ? err.message : 'Could not update favorite status',
+      );
+    }
+  }, [currentEntry, currentDeviceDetails, busyAction, syncedServerMediaItem, toggleFavorite]);
 
   const getItemLayout = useCallback(
-    (_: ArrayLike<MediaItem> | null | undefined, index: number) => ({
+    (_: ArrayLike<ViewerEntry> | null | undefined, index: number) => ({
       length: screenW,
       offset: screenW * index,
       index,
@@ -553,42 +871,90 @@ export const MediaViewerModal: React.FC<MediaViewerModalProps> = ({
   const handleMomentumScrollEnd = useCallback(
     (e: NativeSyntheticEvent<NativeScrollEvent>) => {
       const idx = Math.round(e.nativeEvent.contentOffset.x / Math.max(1, screenW));
-      if (idx >= 0 && idx < items.length) {
+      if (idx >= 0 && idx < entries.length) {
         onIndexChange(idx);
         setIsZoomed(false);
       }
     },
-    [screenW, items.length, onIndexChange],
+    [screenW, entries.length, onIndexChange],
+  );
+
+  const handleRetryDeviceAsset = useCallback(
+    (asset: Asset) => {
+      void loadDeviceAssetDetails(asset);
+    },
+    [loadDeviceAssetDetails],
   );
 
   const renderSlide = useCallback(
-    ({ item, index }: { item: MediaItem; index: number }) => {
+    ({ item: entry, index }: { item: ViewerEntry; index: number }) => {
       const active = index === currentIndex;
-      if (item.kind === 'video') {
+
+      if (entry.source === 'cloud') {
+        const { item } = entry;
+        if (item.kind === 'video') {
+          return (
+            <VideoSlide
+              isActive={active}
+              screenW={screenW}
+              screenH={screenH}
+              videoUri={client.getFileUrl(item.id)}
+              posterUri={client.getThumbUrl(item.id, 'lg')}
+              headers={authHeaders}
+              cacheKeyPoster={`${item.sha256}-lg`}
+              onSingleTap={toggleChrome}
+              onDismiss={onClose}
+              backdropOpacity={backdropOpacity}
+            />
+          );
+        }
         return (
-          <VideoSlide
-            sha256={item.sha256}
+          <PhotoSlide
             isActive={active}
             screenW={screenW}
             screenH={screenH}
-            videoUrl={client.getFileUrl(item.id)}
-            posterUrl={client.getThumbUrl(item.id, 'lg')}
-            authHeaders={authHeaders}
+            previewUri={client.getThumbUrl(item.id, 'lg')}
+            originalUri={client.getFileUrl(item.id)}
+            headers={authHeaders}
+            cacheKeyPreview={`${item.sha256}-lg`}
+            cacheKeyOriginal={`${item.sha256}-orig`}
+            onSingleTap={toggleChrome}
+            onZoomChange={setIsZoomed}
+            onDismiss={onClose}
+            backdropOpacity={backdropOpacity}
+          />
+        );
+      }
+
+      const details = deviceDetailsById[entry.id];
+      const loading = Boolean(deviceLoadingById[entry.id]);
+      const error = deviceErrorById[entry.id] ?? null;
+
+      if (details?.info.mediaType === MediaType.VIDEO) {
+        return (
+          <VideoSlide
+            isActive={active}
+            screenW={screenW}
+            screenH={screenH}
+            videoUri={details.info.uri}
             onSingleTap={toggleChrome}
             onDismiss={onClose}
             backdropOpacity={backdropOpacity}
           />
         );
       }
+
       return (
         <PhotoSlide
-          sha256={item.sha256}
           isActive={active}
           screenW={screenW}
           screenH={screenH}
-          previewUrl={client.getThumbUrl(item.id, 'lg')}
-          originalUrl={client.getFileUrl(item.id)}
-          authHeaders={authHeaders}
+          previewUri={details?.info.uri ?? null}
+          originalUri={details?.info.uri ?? null}
+          loading={loading}
+          error={error}
+          retryAsset={entry.asset}
+          onRetry={handleRetryDeviceAsset}
           onSingleTap={toggleChrome}
           onZoomChange={setIsZoomed}
           onDismiss={onClose}
@@ -596,20 +962,59 @@ export const MediaViewerModal: React.FC<MediaViewerModalProps> = ({
         />
       );
     },
-    [currentIndex, screenW, screenH, client, authHeaders, toggleChrome, onClose, backdropOpacity],
+    [
+      currentIndex,
+      screenW,
+      screenH,
+      client,
+      authHeaders,
+      toggleChrome,
+      onClose,
+      backdropOpacity,
+      deviceDetailsById,
+      deviceLoadingById,
+      deviceErrorById,
+      handleRetryDeviceAsset,
+    ],
   );
+
+  const topBarStyle = useMemo(
+    () => [styles.topBar, { paddingTop: insets.top + 8 }],
+    [insets.top],
+  );
+  const bottomBarStyle = useMemo(
+    () => [styles.bottomBar, { paddingBottom: Math.max(insets.bottom, 14) }],
+    [insets.bottom],
+  );
+  const infoSheetStyle = useMemo(
+    () => [
+      styles.infoSheet,
+      { backgroundColor: colors.surface, paddingBottom: Math.max(insets.bottom, 20) },
+    ],
+    [colors.surface, insets.bottom],
+  );
+  const infoScrollStyle = useMemo(() => ({ maxHeight: screenH * 0.68 }), [screenH]);
 
   const openInfo = useCallback(() => setInfoOpen(true), []);
   const closeInfo = useCallback(() => setInfoOpen(false), []);
   const openAlbumPicker = useCallback(() => setAlbumPickerOpen(true), []);
   const closeAlbumPicker = useCallback(() => setAlbumPickerOpen(false), []);
-  const handleToggleFav = useCallback(() => {
-    if (currentItem) toggleFavorite(currentItem);
-  }, [currentItem, toggleFavorite]);
 
-  if (!visible || items.length === 0) {
+  if (!visible || entries.length === 0 || !currentEntry) {
     return null;
   }
+
+  const isFavorite = currentCloudItem
+    ? currentCloudItem.is_favorite
+    : Boolean(currentDeviceDetails?.isFavorite);
+
+  const takenLabel = currentCloudItem
+    ? formatFullDateTime(currentCloudItem.taken_at)
+    : currentDeviceDetails?.info.creationTime
+      ? formatFullDateTime(new Date(currentDeviceDetails.info.creationTime).toISOString())
+      : currentDeviceDetails?.info.filename ?? 'Device media';
+
+  const deviceExifSummary = formatDeviceExifSummary(currentDeviceDetails?.exif ?? null);
 
   return (
     <Modal visible={visible} transparent animationType="fade" onRequestClose={onClose} statusBarTranslucent>
@@ -617,13 +1022,13 @@ export const MediaViewerModal: React.FC<MediaViewerModalProps> = ({
         <Animated.View style={[styles.backdrop, backdropStyle]}>
           <FlatList
             ref={listRef}
-            data={items}
+            data={entries}
             horizontal
             pagingEnabled
             scrollEnabled={!isZoomed}
             showsHorizontalScrollIndicator={false}
             keyExtractor={viewerKeyExtractor}
-            initialScrollIndex={Math.max(0, Math.min(items.length - 1, initialIndex))}
+            initialScrollIndex={Math.max(0, Math.min(entries.length - 1, initialIndex))}
             getItemLayout={getItemLayout}
             windowSize={3}
             initialNumToRender={1}
@@ -634,30 +1039,48 @@ export const MediaViewerModal: React.FC<MediaViewerModalProps> = ({
           />
 
           {/* Top Bar */}
-          {chromeVisible && currentItem ? (
-            <View style={[styles.topBar, { paddingTop: insets.top + 8 }]}>
-              <Pressable onPress={onClose} style={styles.iconBtn} hitSlop={10}>
+          {chromeVisible ? (
+            <View style={topBarStyle}>
+              <Pressable
+                accessibilityRole="button"
+                accessibilityLabel="Close viewer"
+                onPress={onClose}
+                style={styles.iconBtn}
+                hitSlop={10}
+              >
                 <MaterialIcons name="arrow-back" size={24} color="#ffffff" />
               </Pressable>
 
               <View style={styles.topCenter}>
                 <Text style={styles.topDate} numberOfLines={1}>
-                  {formatFullDateTime(currentItem.taken_at)}
+                  {takenLabel}
                 </Text>
                 <Text style={styles.topSub} numberOfLines={1}>
-                  {currentIndex + 1} / {items.length}
+                  {currentIndex + 1} / {entries.length}
                 </Text>
               </View>
 
               <View style={styles.topRight}>
-                <Pressable onPress={handleToggleFav} style={styles.iconBtn} hitSlop={10}>
+                <Pressable
+                  accessibilityRole="button"
+                  accessibilityLabel={isFavorite ? 'Remove favorite' : 'Favorite'}
+                  onPress={handleToggleFav}
+                  style={styles.iconBtn}
+                  hitSlop={10}
+                >
                   <MaterialIcons
-                    name={currentItem.is_favorite ? 'star' : 'star-border'}
+                    name={isFavorite ? 'star' : 'star-border'}
                     size={24}
-                    color={currentItem.is_favorite ? '#fbbc04' : '#ffffff'}
+                    color={isFavorite ? '#fbbc04' : '#ffffff'}
                   />
                 </Pressable>
-                <Pressable onPress={openInfo} style={styles.iconBtn} hitSlop={10}>
+                <Pressable
+                  accessibilityRole="button"
+                  accessibilityLabel="Media details"
+                  onPress={openInfo}
+                  style={styles.iconBtn}
+                  hitSlop={10}
+                >
                   <MaterialIcons name="info-outline" size={24} color="#ffffff" />
                 </Pressable>
               </View>
@@ -665,40 +1088,95 @@ export const MediaViewerModal: React.FC<MediaViewerModalProps> = ({
           ) : null}
 
           {/* Bottom Action Bar */}
-          {chromeVisible && currentItem ? (
-            <View style={[styles.bottomBar, { paddingBottom: Math.max(insets.bottom, 14) }]}>
-              <Pressable onPress={handleShare} style={styles.bottomAction}>
+          {chromeVisible ? (
+            <View style={bottomBarStyle}>
+              <Pressable
+                accessibilityRole="button"
+                accessibilityLabel="Share"
+                onPress={handleShare}
+                style={styles.bottomAction}
+              >
                 <MaterialIcons name="share" size={22} color="#ffffff" />
                 <Text style={styles.bottomLabel}>Share</Text>
               </Pressable>
 
-              {!currentItem.is_trashed ? (
-                <Pressable onPress={openAlbumPicker} style={styles.bottomAction}>
+              {albumTargetMediaId ? (
+                <Pressable
+                  accessibilityRole="button"
+                  accessibilityLabel="Add to album"
+                  onPress={openAlbumPicker}
+                  style={styles.bottomAction}
+                >
                   <MaterialIcons name="add-photo-alternate" size={22} color="#ffffff" />
                   <Text style={styles.bottomLabel}>Album</Text>
                 </Pressable>
               ) : null}
 
-              <Pressable onPress={handleSaveToDevice} style={styles.bottomAction}>
-                <MaterialIcons name="download" size={22} color="#ffffff" />
-                <Text style={styles.bottomLabel}>Save</Text>
-              </Pressable>
+              {currentCloudItem ? (
+                <Pressable
+                  accessibilityRole="button"
+                  accessibilityLabel="Save to device"
+                  onPress={handleSaveToDevice}
+                  style={styles.bottomAction}
+                >
+                  <MaterialIcons name="download" size={22} color="#ffffff" />
+                  <Text style={styles.bottomLabel}>Save</Text>
+                </Pressable>
+              ) : (
+                <Pressable
+                  accessibilityRole="button"
+                  accessibilityLabel={currentLedger ? 'Backed up' : 'Back up now'}
+                  onPress={currentLedger ? undefined : handleBackupNow}
+                  style={styles.bottomAction}
+                >
+                  <MaterialIcons
+                    name={currentLedger ? 'cloud-done' : 'cloud-upload'}
+                    size={22}
+                    color={currentLedger ? '#81c995' : '#ffffff'}
+                  />
+                  <Text style={[styles.bottomLabel, currentLedger ? styles.backedUpLabel : null]}>
+                    {currentLedger ? 'Backed up' : 'Back up'}
+                  </Text>
+                </Pressable>
+              )}
 
-              <Pressable onPress={handleTrashOrRestore} style={styles.bottomAction}>
-                <MaterialIcons
-                  name={currentItem.is_trashed ? 'restore-from-trash' : 'delete-outline'}
-                  size={22}
-                  color="#ffffff"
-                />
-                <Text style={styles.bottomLabel}>
-                  {currentItem.is_trashed ? 'Restore' : 'Trash'}
-                </Text>
-              </Pressable>
+              {currentCloudItem ? (
+                <Pressable
+                  accessibilityRole="button"
+                  accessibilityLabel={currentCloudItem.is_trashed ? 'Restore' : 'Move to trash'}
+                  onPress={handleTrashOrRestore}
+                  style={styles.bottomAction}
+                >
+                  <MaterialIcons
+                    name={currentCloudItem.is_trashed ? 'restore-from-trash' : 'delete-outline'}
+                    size={22}
+                    color="#ffffff"
+                  />
+                  <Text style={styles.bottomLabel}>
+                    {currentCloudItem.is_trashed ? 'Restore' : 'Trash'}
+                  </Text>
+                </Pressable>
+              ) : (
+                <Pressable
+                  accessibilityRole="button"
+                  accessibilityLabel="Delete from device"
+                  onPress={handleDeleteFromDevice}
+                  style={styles.bottomAction}
+                >
+                  <MaterialIcons name="delete-outline" size={22} color="#ffffff" />
+                  <Text style={styles.bottomLabel}>Delete</Text>
+                </Pressable>
+              )}
 
-              {currentItem.is_trashed ? (
-                <Pressable onPress={handleDeleteForever} style={styles.bottomAction}>
+              {currentCloudItem?.is_trashed ? (
+                <Pressable
+                  accessibilityRole="button"
+                  accessibilityLabel="Delete permanently"
+                  onPress={handleDeleteForever}
+                  style={styles.bottomAction}
+                >
                   <MaterialIcons name="delete-forever" size={22} color="#f2b8b5" />
-                  <Text style={[styles.bottomLabel, { color: '#f2b8b5' }]}>Delete</Text>
+                  <Text style={[styles.bottomLabel, styles.destructiveLabel]}>Delete</Text>
                 </Pressable>
               ) : null}
             </View>
@@ -723,16 +1201,7 @@ export const MediaViewerModal: React.FC<MediaViewerModalProps> = ({
               style={[styles.infoBackdrop, { backgroundColor: colors.scrim }]}
               onPress={closeInfo}
             >
-              <Pressable
-                style={[
-                  styles.infoSheet,
-                  {
-                    backgroundColor: colors.surface,
-                    paddingBottom: Math.max(insets.bottom, 20),
-                  },
-                ]}
-                onPress={(e) => e.stopPropagation()}
-              >
+              <Pressable style={infoSheetStyle} onPress={(e) => e.stopPropagation()}>
                 <View style={styles.infoHandle} />
                 <View style={styles.infoHeader}>
                   <Text style={[styles.infoTitle, { color: colors.onSurface }]}>Details</Text>
@@ -741,20 +1210,18 @@ export const MediaViewerModal: React.FC<MediaViewerModalProps> = ({
                   </Pressable>
                 </View>
 
-                {currentItem ? (
+                {currentCloudItem ? (
                   <ScrollView
                     showsVerticalScrollIndicator={false}
                     keyboardShouldPersistTaps="handled"
                     keyboardDismissMode="on-drag"
-                    style={{ maxHeight: screenH * 0.68 }}
+                    style={infoScrollStyle}
                   >
                     <View style={styles.captionBox}>
                       <TextInput
                         value={captionDraft}
                         onChangeText={(value) => {
-                          if (currentItem) {
-                            setCaptionDraftState({ itemId: currentItem.id, value });
-                          }
+                          setCaptionDraftState({ itemId: currentCloudItem.id, value });
                         }}
                         placeholder="Add a description"
                         placeholderTextColor={colors.onSurfaceVariant}
@@ -764,7 +1231,7 @@ export const MediaViewerModal: React.FC<MediaViewerModalProps> = ({
                         ]}
                         multiline
                       />
-                      {captionDraft.trim() !== (currentItem.caption ?? '') ? (
+                      {captionDraft.trim() !== (currentCloudItem.caption ?? '') ? (
                         <Pressable
                           onPress={handleSaveCaption}
                           style={[styles.saveCaptionBtn, { backgroundColor: colors.primary }]}
@@ -779,28 +1246,28 @@ export const MediaViewerModal: React.FC<MediaViewerModalProps> = ({
                     <InfoRow
                       icon="event"
                       label="Taken"
-                      value={formatFullDateTime(currentItem.taken_at)}
+                      value={formatFullDateTime(currentCloudItem.taken_at)}
                       colors={colors}
                     />
                     <InfoRow
                       icon="insert-drive-file"
-                      label={currentItem.filename}
-                      value={`${currentItem.width ?? '?'} × ${currentItem.height ?? '?'}  •  ${formatBytes(currentItem.size_bytes)}  •  ${currentItem.mime_type}`}
+                      label={currentCloudItem.filename}
+                      value={`${currentCloudItem.width ?? '?'} × ${currentCloudItem.height ?? '?'}  •  ${formatBytes(currentCloudItem.size_bytes)}  •  ${currentCloudItem.mime_type}`}
                       colors={colors}
                     />
-                    {currentItem.camera_make || currentItem.camera_model ? (
+                    {currentCloudItem.camera_make || currentCloudItem.camera_model ? (
                       <InfoRow
                         icon="photo-camera"
-                        label={[currentItem.camera_make, currentItem.camera_model]
+                        label={[currentCloudItem.camera_make, currentCloudItem.camera_model]
                           .filter(Boolean)
                           .join(' ')}
                         value={
                           [
-                            currentItem.lens,
-                            currentItem.aperture,
-                            currentItem.shutter_speed,
-                            currentItem.focal_length,
-                            currentItem.iso ? `ISO ${currentItem.iso}` : null,
+                            currentCloudItem.lens,
+                            currentCloudItem.aperture,
+                            currentCloudItem.shutter_speed,
+                            currentCloudItem.focal_length,
+                            currentCloudItem.iso ? `ISO ${currentCloudItem.iso}` : null,
                           ]
                             .filter(Boolean)
                             .join('  •  ') || 'Camera EXIF'
@@ -808,31 +1275,89 @@ export const MediaViewerModal: React.FC<MediaViewerModalProps> = ({
                         colors={colors}
                       />
                     ) : null}
-                    {currentItem.gps_lat !== null && currentItem.gps_lon !== null ? (
+                    {currentCloudItem.gps_lat !== null && currentCloudItem.gps_lon !== null ? (
                       <InfoRow
                         icon="location-on"
                         label="GPS Coordinates"
-                        value={`${currentItem.gps_lat.toFixed(5)}, ${currentItem.gps_lon.toFixed(5)}`}
+                        value={`${currentCloudItem.gps_lat.toFixed(5)}, ${currentCloudItem.gps_lon.toFixed(5)}`}
                         colors={colors}
                       />
                     ) : null}
                     <InfoRow
                       icon="fingerprint"
                       label="SHA-256"
-                      value={currentItem.sha256}
+                      value={currentCloudItem.sha256}
                       colors={colors}
                     />
                   </ScrollView>
-                ) : null}
+                ) : currentDeviceDetails ? (
+                  <ScrollView showsVerticalScrollIndicator={false} style={infoScrollStyle}>
+                    <InfoRow
+                      icon="event"
+                      label="Taken"
+                      value={
+                        currentDeviceDetails.info.creationTime
+                          ? formatFullDateTime(
+                              new Date(currentDeviceDetails.info.creationTime).toISOString(),
+                            )
+                          : 'Unknown'
+                      }
+                      colors={colors}
+                    />
+                    <InfoRow
+                      icon="insert-drive-file"
+                      label={currentDeviceDetails.info.filename}
+                      value={[
+                        `${currentDeviceDetails.info.width} × ${currentDeviceDetails.info.height}`,
+                        currentDeviceDetails.info.mediaType === MediaType.VIDEO &&
+                        currentDeviceDetails.info.duration
+                          ? formatDuration(currentDeviceDetails.info.duration)
+                          : null,
+                        currentDeviceDetails.info.mediaType,
+                      ]
+                        .filter(Boolean)
+                        .join('  •  ')}
+                      colors={colors}
+                    />
+                    <InfoRow
+                      icon={currentLedger ? 'cloud-done' : 'cloud-off'}
+                      label={currentLedger ? 'Backed up to Lumina' : 'On device only'}
+                      value={
+                        currentLedger
+                          ? `Backed up ${formatFullDateTime(currentLedger.backedUpAt)}`
+                          : 'Not yet backed up to server'
+                      }
+                      colors={colors}
+                    />
+                    {deviceExifSummary.cameraTitle ? (
+                      <InfoRow
+                        icon="photo-camera"
+                        label={deviceExifSummary.cameraTitle}
+                        value={deviceExifSummary.cameraSpecs}
+                        colors={colors}
+                      />
+                    ) : null}
+                    {currentDeviceDetails.location ? (
+                      <InfoRow
+                        icon="location-on"
+                        label="GPS Coordinates"
+                        value={`${currentDeviceDetails.location.latitude.toFixed(5)}, ${currentDeviceDetails.location.longitude.toFixed(5)}`}
+                        colors={colors}
+                      />
+                    ) : null}
+                  </ScrollView>
+                ) : (
+                  <ActivityIndicator size="small" color={colors.primary} style={{ marginVertical: 20 }} />
+                )}
               </Pressable>
             </Pressable>
           </KeyboardAvoidingView>
         ) : null}
 
-        {currentItem ? (
+        {albumTargetMediaId ? (
           <AlbumPickerModal
             visible={albumPickerOpen}
-            mediaIds={[currentItem.id]}
+            mediaIds={[albumTargetMediaId]}
             inline
             onClose={closeAlbumPicker}
           />
@@ -881,6 +1406,28 @@ const styles = StyleSheet.create({
     position: 'absolute',
     alignItems: 'center',
     justifyContent: 'center',
+  },
+  fallbackBox: {
+    alignItems: 'center',
+    justifyContent: 'center',
+    gap: 12,
+    paddingHorizontal: 24,
+  },
+  fallbackText: {
+    color: '#ffffff',
+    fontSize: 14,
+    textAlign: 'center',
+  },
+  retryBtn: {
+    paddingHorizontal: 18,
+    paddingVertical: 10,
+    borderRadius: 18,
+    backgroundColor: 'rgba(255,255,255,0.16)',
+  },
+  retryText: {
+    color: '#ffffff',
+    fontSize: 13,
+    fontWeight: '600',
   },
   topBar: {
     position: 'absolute',
@@ -939,6 +1486,12 @@ const styles = StyleSheet.create({
     color: '#ffffff',
     fontSize: 11,
     fontWeight: '500',
+  },
+  backedUpLabel: {
+    color: '#81c995',
+  },
+  destructiveLabel: {
+    color: '#f2b8b5',
   },
   busyToast: {
     position: 'absolute',

@@ -123,6 +123,7 @@ export interface BackupSettings {
   enabled: boolean;
   wifiOnly: boolean;
   includeVideos: boolean;
+  includedAlbumIds: string[] | null;
   lastBackupAt: string | null;
   lastUploadedCount: number;
   lastSkippedCount: number;
@@ -136,5 +137,6 @@ export interface BackupProgress {
   total: number;
   uploaded: number;
   skipped: number;
+  hasMore?: boolean;
   currentFile?: string;
 }

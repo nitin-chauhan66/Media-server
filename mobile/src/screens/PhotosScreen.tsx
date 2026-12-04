@@ -1,9 +1,10 @@
 import { MaterialIcons } from '@expo/vector-icons';
-import React, { useCallback } from 'react';
+import React, { useCallback, useState } from 'react';
 import { ActivityIndicator, Alert, Pressable, StyleSheet, Text, View } from 'react-native';
 import { useSafeAreaInsets } from 'react-native-safe-area-context';
 import { LuminaLogo } from '../components/LuminaLogo';
 import { MediaTimelineGrid } from '../components/MediaTimelineGrid';
+import { DeviceGalleryScreen } from './DeviceGalleryScreen';
 import {
   useAppActions,
   useAppAuth,
@@ -15,11 +16,13 @@ import type { GridDensity } from '../types/media';
 
 interface PhotosScreenProps {
   onOpenSettings: () => void;
+  isActive: boolean;
 }
 
 const DENSITIES: GridDensity[] = [2, 3, 4, 5];
 
-export const PhotosScreen: React.FC<PhotosScreenProps> = ({ onOpenSettings }) => {
+export const PhotosScreen: React.FC<PhotosScreenProps> = ({ onOpenSettings, isActive }) => {
+  const [showServerLibrary, setShowServerLibrary] = useState(false);
   const { colors } = useTheme();
   const { user } = useAppAuth();
   const { activeMedia, gridColumns, setGridColumns } = useLibrary();
@@ -53,6 +56,17 @@ export const PhotosScreen: React.FC<PhotosScreenProps> = ({ onOpenSettings }) =>
     .slice(0, 1)
     .toUpperCase();
 
+  if (!showServerLibrary) {
+    return (
+      <DeviceGalleryScreen
+        onOpenSettings={onOpenSettings}
+        isActive={isActive}
+        cameraRollOnly
+        onOpenServerPhotos={() => setShowServerLibrary(true)}
+      />
+    );
+  }
+
   return (
     <View style={[styles.root, { backgroundColor: colors.background }]}>
       {/* Google Photos-style Top App Bar */}
@@ -75,6 +89,16 @@ export const PhotosScreen: React.FC<PhotosScreenProps> = ({ onOpenSettings }) =>
           {syncing ? (
             <ActivityIndicator size="small" color={colors.primary} style={{ marginRight: 4 }} />
           ) : null}
+
+          <Pressable
+            accessibilityRole="button"
+            accessibilityLabel="View camera roll photos"
+            onPress={() => setShowServerLibrary(false)}
+            style={[styles.iconBtn, { backgroundColor: colors.surfaceContainer }]}
+            hitSlop={6}
+          >
+            <MaterialIcons name="photo-library" size={20} color={colors.primary} />
+          </Pressable>
 
           <Pressable
             onPress={cycleDensity}

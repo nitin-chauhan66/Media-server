@@ -2,6 +2,10 @@ import assert from 'node:assert/strict';
 import test from 'node:test';
 import { formatBytes, formatDayHeading, formatDuration } from '../src/utils/format.ts';
 import { normalizeServerUrl } from '../src/utils/url.ts';
+import {
+  getDefaultBackupFolderIds,
+  isBackupFolderEnabled,
+} from '../src/utils/backupFolders.ts';
 
 test('normalizeServerUrl normalizes valid URLs and rejects invalid ones', () => {
   assert.equal(normalizeServerUrl(''), '');
@@ -38,4 +42,25 @@ test('formatDayHeading resolves Today and Yesterday relative to reference date',
   assert.equal(formatDayHeading('2026-12-02', todayRef), 'Today');
   assert.equal(formatDayHeading('2026-12-01', todayRef), 'Yesterday');
   assert.ok(formatDayHeading('2025-05-10', todayRef).includes('2025'));
+});
+
+test('backup folders default to Camera Roll and keep it included', () => {
+  const folders = [
+    { id: 'camera', title: 'Camera' },
+    { id: 'downloads', title: 'Downloads' },
+  ];
+
+  assert.deepEqual(getDefaultBackupFolderIds(folders), ['camera']);
+  assert.equal(isBackupFolderEnabled(folders[0], [], ['camera']), true);
+  assert.equal(isBackupFolderEnabled(folders[1], [], ['camera']), false);
+  assert.equal(isBackupFolderEnabled(folders[1], ['downloads'], ['camera']), true);
+});
+
+test('backup folder defaults fall back to all folders when Camera Roll is not identifiable', () => {
+  const folders = [
+    { id: 'one', title: 'Photos' },
+    { id: 'two', title: 'Screenshots' },
+  ];
+
+  assert.deepEqual(getDefaultBackupFolderIds(folders), ['one', 'two']);
 });
