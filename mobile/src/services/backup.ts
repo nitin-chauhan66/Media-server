@@ -17,6 +17,7 @@ import {
   markRowsDoneBatch,
   markRowsHashedBatch,
   markRowUploading,
+  pruneStaleAlbumAssets,
   resetStuckUploadingRows,
   upsertFolderSyncState,
   upsertScannedAssetsBatch,
@@ -152,6 +153,7 @@ async function scanFoldersIntoQueue(params: {
     let newestModTime = syncState?.newest_mod_time ?? 0;
     let reachedWatermark = false;
     let completedFullScan = true;
+    const scanStartedAt = Date.now();
 
     while (!params.signal.aborted) {
       const sortField = needsFullReconcile
@@ -185,13 +187,13 @@ async function scanFoldersIntoQueue(params: {
       if (!needsFullReconcile && syncState && syncState.newest_mod_time > 0) {
         const freshMetas = metas.filter((m) => m.modificationTime > syncState.newest_mod_time);
         if (freshMetas.length > 0) {
-          totalEnqueued += await upsertScannedAssetsBatch(freshMetas);
+          totalEnqueued += await upsertScannedAssetsBatch(freshMetas, scanStartedAt);
         }
         if (freshMetas.length < metas.length || offset + page.length >= SCAN_PAGE_SIZE * 2) {
           reachedWatermark = true;
         }
       } else {
-        totalEnqueued += await upsertScannedAssetsBatch(metas);
+        totalEnqueued += await upsertScannedAssetsBatch(metas, scanStartedAt);
       }
 
       scannedTotal += page.length;
@@ -209,6 +211,7 @@ async function scanFoldersIntoQueue(params: {
     }
 
     if (needsFullReconcile && completedFullScan) {
+      await pruneStaleAlbumAssets(scanKey, scanStartedAt);
       await upsertFolderSyncState({
         album_id: scanKey,
         last_full_scan_at: Date.now(),

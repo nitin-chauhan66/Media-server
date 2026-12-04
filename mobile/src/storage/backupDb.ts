@@ -85,11 +85,18 @@ async function openAndMigrateDb(): Promise<SQLite.SQLiteDatabase> {
       updated_at INTEGER NOT NULL
     );
 
+    CREATE TABLE IF NOT EXISTS album_assets (
+      album_id TEXT NOT NULL,
+      asset_id TEXT NOT NULL,
+      last_seen_at INTEGER NOT NULL DEFAULT 0,
+      PRIMARY KEY (album_id, asset_id)
+    );
+
     CREATE INDEX IF NOT EXISTS idx_backup_queue_pending
       ON backup_queue (status, next_retry_at, creation_time DESC);
 
-    CREATE INDEX IF NOT EXISTS idx_backup_queue_album
-      ON backup_queue (album_id, status);
+    CREATE INDEX IF NOT EXISTS idx_album_assets_album
+      ON album_assets (album_id, last_seen_at);
   `);
 
   const migrated = await db.getFirstAsync<{ value: string }>(
@@ -173,7 +180,10 @@ export async function upsertFolderSyncState(state: FolderSyncState): Promise<voi
   );
 }
 
-export async function upsertScannedAssetsBatch(assets: ScannedAssetMeta[]): Promise<number> {
+export async function upsertScannedAssetsBatch(
+  assets: ScannedAssetMeta[],
+  seenAt = Date.now(),
+): Promise<number> {
   if (assets.length === 0) return 0;
   const db = await getBackupDb();
   const existingMap = new Map<string, ExistingQueueMeta>();
@@ -201,12 +211,20 @@ export async function upsertScannedAssetsBatch(assets: ScannedAssetMeta[]): Prom
   }
 
   const actions = reconcileAssetBatch(assets, existingMap);
-  if (actions.length === 0) return 0;
-
   const now = Date.now();
   let enqueued = 0;
 
   await db.withTransactionAsync(async () => {
+    for (const a of assets) {
+      await db.runAsync(
+        `INSERT INTO album_assets (album_id, asset_id, last_seen_at)
+         VALUES (?, ?, ?)
+         ON CONFLICT(album_id, asset_id) DO UPDATE SET
+           last_seen_at = excluded.last_seen_at`,
+        [a.albumId, a.assetId, seenAt],
+      );
+    }
+
     for (const action of actions) {
       const a = action.asset;
       if (action.type === 'insert') {
@@ -258,6 +276,17 @@ export async function upsertScannedAssetsBatch(assets: ScannedAssetMeta[]): Prom
   });
 
   return enqueued;
+}
+
+export async function pruneStaleAlbumAssets(
+  albumId: string,
+  minSeenAt: number,
+): Promise<void> {
+  const db = await getBackupDb();
+  await db.runAsync(
+    'DELETE FROM album_assets WHERE album_id = ? AND last_seen_at < ?',
+    [albumId, minSeenAt],
+  );
 }
 
 export async function getNextPendingBatch(
@@ -529,5 +558,86 @@ export async function getDoneLedgerForAssetIds(
       };
     }
   }
+  return map;
+}
+
+export async function getAssetStatusForIds(
+  assetIds: string[],
+): Promise<Record<string, BackupQueueStatus>> {
+  if (assetIds.length === 0) return {};
+  const db = await getBackupDb();
+  const map: Record<string, BackupQueueStatus> = {};
+  const chunkSize = 200;
+
+  for (let i = 0; i < assetIds.length; i += chunkSize) {
+    const chunk = assetIds.slice(i, i + chunkSize);
+    const placeholders = chunk.map(() => '?').join(',');
+    const rows = await db.getAllAsync<{
+      asset_id: string;
+      status: BackupQueueStatus;
+    }>(
+      `SELECT asset_id, status
+       FROM backup_queue
+       WHERE asset_id IN (${placeholders})`,
+      chunk,
+    );
+    for (const row of rows) {
+      map[row.asset_id] = row.status;
+    }
+  }
+  return map;
+}
+
+export interface FolderBackupStats {
+  total: number;
+  done: number;
+  pending: number;
+  uploading: number;
+  failed: number;
+  initialScanDone: boolean;
+}
+
+export async function getFolderBackupStats(): Promise<Record<string, FolderBackupStats>> {
+  const db = await getBackupDb();
+  const [queueRows, syncRows] = await Promise.all([
+    db.getAllAsync<{ album_id: string; status: BackupQueueStatus; cnt: number }>(
+      `SELECT aa.album_id, bq.status, COUNT(*) as cnt
+       FROM album_assets aa
+       JOIN backup_queue bq ON aa.asset_id = bq.asset_id
+       GROUP BY aa.album_id, bq.status`,
+    ),
+    db.getAllAsync<{ album_id: string; is_initial_scan_done: number }>(
+      'SELECT album_id, is_initial_scan_done FROM folder_sync_state',
+    ),
+  ]);
+
+  const map: Record<string, FolderBackupStats> = {};
+  const ensure = (albumId: string): FolderBackupStats => {
+    if (!map[albumId]) {
+      map[albumId] = {
+        total: 0,
+        done: 0,
+        pending: 0,
+        uploading: 0,
+        failed: 0,
+        initialScanDone: false,
+      };
+    }
+    return map[albumId];
+  };
+
+  for (const s of syncRows) {
+    ensure(s.album_id).initialScanDone = s.is_initial_scan_done === 1;
+  }
+
+  for (const row of queueRows) {
+    const entry = ensure(row.album_id);
+    entry.total += row.cnt;
+    if (row.status === 'done') entry.done += row.cnt;
+    else if (row.status === 'uploading') entry.uploading += row.cnt;
+    else if (row.status === 'failed_permanent') entry.failed += row.cnt;
+    else entry.pending += row.cnt;
+  }
+
   return map;
 }

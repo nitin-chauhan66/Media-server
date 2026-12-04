@@ -3,12 +3,17 @@ import test from 'node:test';
 import {
   classifyBackupError,
   computeBackoffMs,
+  getFolderBackupBadgeState,
   getUploadConcurrency,
   guessMimeTypeFromFilename,
   isSupportedMediaFilename,
   mergeSortedMediaDesc,
   reconcileAssetBatch,
 } from '../src/services/backupCore.ts';
+import {
+  BoundedLruCache,
+  LifoThumbnailScheduler,
+} from '../src/utils/thumbQueue.ts';
 
 test('classifyBackupError distinguishes auth, permanent, icloud, and transient errors', () => {
   assert.equal(classifyBackupError({ status: 401, message: 'Unauthorized' }).kind, 'auth');
@@ -93,4 +98,116 @@ test('mergeSortedMediaDesc inserts small batches in descending order and support
     afterDelete.map((m) => m.id),
     ['d', 'c', 'a'],
   );
+});
+
+test('getFolderBackupBadgeState only marks folder done when all items are backed up and folder is included', () => {
+  assert.equal(
+    getFolderBackupBadgeState({
+      backupEnabled: false,
+      deviceAssetCount: 10,
+      initialScanDone: true,
+      done: 10,
+      pending: 0,
+      uploading: 0,
+      failed: 0,
+    }),
+    'excluded',
+  );
+  assert.equal(
+    getFolderBackupBadgeState({
+      backupEnabled: true,
+      deviceAssetCount: 10,
+      initialScanDone: false,
+      done: 10,
+      pending: 0,
+      uploading: 0,
+      failed: 0,
+    }),
+    'syncing',
+  );
+  assert.equal(
+    getFolderBackupBadgeState({
+      backupEnabled: true,
+      deviceAssetCount: 10,
+      initialScanDone: true,
+      done: 8,
+      pending: 2,
+      uploading: 0,
+      failed: 0,
+    }),
+    'syncing',
+  );
+  assert.equal(
+    getFolderBackupBadgeState({
+      backupEnabled: true,
+      deviceAssetCount: 10,
+      initialScanDone: true,
+      done: 9,
+      pending: 0,
+      uploading: 0,
+      failed: 1,
+    }),
+    'partial',
+  );
+  assert.equal(
+    getFolderBackupBadgeState({
+      backupEnabled: true,
+      deviceAssetCount: 10,
+      initialScanDone: true,
+      done: 10,
+      pending: 0,
+      uploading: 0,
+      failed: 0,
+    }),
+    'done',
+  );
+});
+
+test('BoundedLruCache evicts oldest entry when capacity is reached', () => {
+  const cache = new BoundedLruCache(2);
+  cache.set('a', 1);
+  cache.set('b', 2);
+  assert.equal(cache.get('a'), 1); // refreshes 'a'
+  cache.set('c', 3); // evicts 'b'
+  assert.equal(cache.get('b'), undefined);
+  assert.equal(cache.get('a'), 1);
+  assert.equal(cache.get('c'), 3);
+});
+
+test('LifoThumbnailScheduler prioritizes newest items, bounds concurrency, and skips aborted tasks', async () => {
+  const scheduler = new LifoThumbnailScheduler(1);
+  const executed = [];
+  let releaseFirst;
+  const firstGate = new Promise((r) => {
+    releaseFirst = r;
+  });
+
+  const p1 = scheduler.enqueue('first', async () => {
+    executed.push('first');
+    await firstGate;
+    return 'thumb-1';
+  });
+
+  const abortedCtrl = new AbortController();
+  const p2 = scheduler.enqueue(
+    'aborted-middle',
+    async () => {
+      executed.push('aborted-middle');
+      return 'thumb-2';
+    },
+    abortedCtrl.signal,
+  );
+  const p3 = scheduler.enqueue('newest-visible', async () => {
+    executed.push('newest-visible');
+    return 'thumb-3';
+  });
+
+  // Cancel middle item before slot frees up
+  abortedCtrl.abort();
+  assert.equal(await p2, null);
+
+  releaseFirst();
+  assert.equal(await p1, 'thumb-1');
+  assert.equal(await p3, 'thumb-3');
+  assert.deepEqual(executed, ['first', 'newest-visible']);
 });

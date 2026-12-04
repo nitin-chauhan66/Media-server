@@ -9,7 +9,7 @@ import {
   syncBackgroundBackupRegistration,
 } from '../services/backup';
 import { compareMediaDesc, mergeSortedMediaDesc } from '../services/backupCore';
-import { markAssetDoneFromManualUpload } from '../storage/backupDb';
+import { getQueueStats, markAssetDoneFromManualUpload } from '../storage/backupDb';
 import {
   clearSessionCaches,
   DEFAULT_BACKUP_SETTINGS,
@@ -427,6 +427,21 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
             setUser(freshUser);
             await setCachedUser(freshUser);
             await refreshLibrary(cacheTruncated);
+            if (bSettings.enabled) {
+              const stats = await getQueueStats().catch(() => null);
+              if (stats && mounted) {
+                setBackupProgress((prev) =>
+                  prev.running
+                    ? prev
+                    : {
+                        ...prev,
+                        pendingCount: stats.pending,
+                        failedCount: stats.failedPermanent,
+                        doneCount: stats.done,
+                      },
+                );
+              }
+            }
             await syncBackgroundBackupRegistration(bSettings.enabled);
             if (bSettings.enabled) await runBackup(false);
           } catch (err) {

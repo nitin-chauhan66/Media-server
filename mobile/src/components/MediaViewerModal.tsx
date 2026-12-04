@@ -50,6 +50,7 @@ import type { BackupLedgerEntry } from '../storage/store';
 import type { LuminaColors } from '../theme/tokens';
 import type { MediaItem } from '../types/media';
 import { formatBytes, formatDuration, formatFullDateTime } from '../utils/format';
+import { getCachedVideoThumbSync } from '../utils/videoThumbs';
 import { AlbumPickerModal } from './AlbumPickerModal';
 
 interface MediaViewerModalProps {
@@ -937,6 +938,7 @@ export const MediaViewerModal: React.FC<MediaViewerModalProps> = ({
             screenW={screenW}
             screenH={screenH}
             videoUri={details.info.uri}
+            posterUri={getCachedVideoThumbSync(entry.id) ?? undefined}
             onSingleTap={toggleChrome}
             onDismiss={onClose}
             backdropOpacity={backdropOpacity}

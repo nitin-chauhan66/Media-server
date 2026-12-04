@@ -30,6 +30,7 @@ import { FolderGridCard } from '../components/FolderGridCard';
 import { LuminaLogo } from '../components/LuminaLogo';
 import { MediaTile } from '../components/MediaTile';
 import { MediaViewerModal } from '../components/MediaViewerModal';
+import { ProfileAvatarButton } from '../components/ProfileAvatarButton';
 import {
   useAppActions,
   useAppAuth,
@@ -37,7 +38,17 @@ import {
   useTheme,
   useTransferStatus,
 } from '../context/AppContext';
-import { getDoneLedgerForAssetIds } from '../storage/backupDb';
+import {
+  getFolderBackupBadgeState,
+  type BackupQueueStatus,
+  type FolderBackupBadgeState,
+} from '../services/backupCore';
+import {
+  getAssetStatusForIds,
+  getDoneLedgerForAssetIds,
+  getFolderBackupStats,
+  type FolderBackupStats,
+} from '../storage/backupDb';
 import { type BackupLedgerEntry } from '../storage/store';
 import type { LuminaColors } from '../theme/tokens';
 import type { GridDensity } from '../types/media';
@@ -46,6 +57,12 @@ import {
   isBackupFolderEnabled,
   isCameraRollFolder,
 } from '../utils/backupFolders';
+import {
+  getCachedAssetMetaSync,
+  getCachedVideoThumbSync,
+  resolveVideoThumbnail,
+  setCachedAssetMeta,
+} from '../utils/videoThumbs';
 
 const PAGE_SIZE = 72;
 const GRID_GAP = 2;
@@ -75,9 +92,19 @@ async function getDeviceAlbums(): Promise<DeviceAlbum[]> {
           .exe()
           .catch(() => [] as Asset[]),
       ]);
-      const coverUri = latestAssets[0]
-        ? await latestAssets[0].getUri().catch(() => null)
-        : null;
+      let coverUri: string | null = null;
+      if (latestAssets[0]) {
+        const [rawUri, mediaType] = await Promise.all([
+          latestAssets[0].getUri().catch(() => null),
+          latestAssets[0].getMediaType().catch(() => MediaType.IMAGE),
+        ]);
+        if (rawUri) {
+          coverUri =
+            mediaType === MediaType.VIDEO
+              ? await resolveVideoThumbnail(latestAssets[0].id, rawUri, 240)
+              : rawUri;
+        }
+      }
       return {
         album,
         title,
@@ -91,45 +118,116 @@ async function getDeviceAlbums(): Promise<DeviceAlbum[]> {
 
 const DeviceMediaTile = React.memo<{
   asset: Asset;
-  backedUp: boolean;
+  backupStatus?: 'done' | 'uploading' | 'pending' | 'failed';
   size: number;
   colors: LuminaColors;
   onPressId: (id: string) => void;
-}>(function DeviceMediaTile({ asset, backedUp, size, colors, onPressId }) {
+}>(function DeviceMediaTile({ asset, backupStatus, size, colors, onPressId }) {
   const [mediaSource, setMediaSource] = useState<{
     id: string;
     uri: string | null;
     isVideo: boolean;
     durationSecs: number | null;
-  } | null>(null);
+  } | null>(() => {
+    const cachedMeta = getCachedAssetMetaSync(asset.id);
+    if (!cachedMeta) return null;
+    if (!cachedMeta.isVideo) {
+      return { id: asset.id, ...cachedMeta };
+    }
+    const cachedThumb = getCachedVideoThumbSync(asset.id);
+    return {
+      id: asset.id,
+      uri: cachedThumb ?? null,
+      isVideo: true,
+      durationSecs: cachedMeta.durationSecs,
+    };
+  });
   const uri = mediaSource?.id === asset.id ? mediaSource.uri : null;
   const isVideo = mediaSource?.id === asset.id && mediaSource.isVideo;
   const durationSecs = mediaSource?.id === asset.id ? mediaSource.durationSecs : null;
 
   useEffect(() => {
     let active = true;
-    asset
-      .getMediaType()
-      .then(async (mediaType) => {
-        const video = mediaType === MediaType.VIDEO;
-        const [resolvedUri, duration] = await Promise.all([
+    const controller = new AbortController();
+
+    const load = async () => {
+      const cachedMeta = getCachedAssetMetaSync(asset.id);
+      let resolvedUri: string | null;
+      let video: boolean;
+      let duration: number | null;
+
+      if (cachedMeta) {
+        resolvedUri = cachedMeta.uri;
+        video = cachedMeta.isVideo;
+        duration = cachedMeta.durationSecs;
+      } else {
+        const mediaType = await asset.getMediaType();
+        video = mediaType === MediaType.VIDEO;
+        const [assetUri, dur] = await Promise.all([
           asset.getUri(),
           video ? asset.getDuration().catch(() => null) : Promise.resolve(null),
         ]);
-        return {
+        resolvedUri = assetUri;
+        duration = dur;
+        setCachedAssetMeta(asset.id, {
           uri: resolvedUri,
           isVideo: video,
           durationSecs: duration,
-        };
-      })
-      .then((source) => {
-        if (active) setMediaSource({ id: asset.id, ...source });
-      })
-      .catch(() => {
-        if (active) setMediaSource({ id: asset.id, uri: null, isVideo: false, durationSecs: null });
-      });
+        });
+      }
+
+      if (!video) {
+        if (active) {
+          setMediaSource({ id: asset.id, uri: resolvedUri, isVideo: false, durationSecs: null });
+        }
+        return;
+      }
+
+      const cachedThumb = getCachedVideoThumbSync(asset.id);
+      if (cachedThumb !== undefined) {
+        if (active) {
+          setMediaSource({
+            id: asset.id,
+            uri: cachedThumb,
+            isVideo: true,
+            durationSecs: duration,
+          });
+        }
+        return;
+      }
+
+      if (active) {
+        setMediaSource({
+          id: asset.id,
+          uri: null,
+          isVideo: true,
+          durationSecs: duration,
+        });
+      }
+
+      const thumbUri = await resolveVideoThumbnail(
+        asset.id,
+        resolvedUri,
+        240,
+        controller.signal,
+      );
+      if (active && !controller.signal.aborted) {
+        setMediaSource({
+          id: asset.id,
+          uri: thumbUri,
+          isVideo: true,
+          durationSecs: duration,
+        });
+      }
+    };
+
+    load().catch(() => {
+      if (active) setMediaSource({ id: asset.id, uri: null, isVideo: false, durationSecs: null });
+    });
+
     return () => {
       active = false;
+      controller.abort();
     };
   }, [asset]);
 
@@ -144,8 +242,8 @@ const DeviceMediaTile = React.memo<{
         id={asset.id}
         kind={isVideo ? 'video' : 'photo'}
         durationSecs={durationSecs}
-        hasThumb={Boolean(uri) && !isVideo}
-        backedUp={backedUp}
+        hasThumb={Boolean(uri)}
+        backupStatus={backupStatus}
         sizePx={size}
         thumbUrl={uri}
         colors={colors}
@@ -159,36 +257,41 @@ const DeviceFolderGridItem = React.memo<{
   folder: DeviceAlbum;
   cardWidth: number;
   isRightCol: boolean;
-  backupEnabled: boolean;
+  badgeState: FolderBackupBadgeState;
   colors: LuminaColors;
   onPress: (folder: DeviceAlbum) => void;
 }>(function DeviceFolderGridItem({
   folder,
   cardWidth,
   isRightCol,
-  backupEnabled,
+  badgeState,
   colors,
   onPress,
 }) {
   const handlePress = useCallback(() => onPress(folder), [onPress, folder]);
 
-  const badge = useMemo(
-    () => (
-      <View
-        style={[
-          styles.folderBackupPill,
-          { backgroundColor: backupEnabled ? colors.valid : 'rgba(0,0,0,0.55)' },
-        ]}
-      >
-        <MaterialIcons
-          name={backupEnabled ? 'cloud-done' : 'cloud-off'}
-          size={14}
-          color={backupEnabled ? colors.onValid : '#ffffff'}
-        />
+  const badge = useMemo(() => {
+    const bg =
+      badgeState === 'done'
+        ? colors.valid
+        : badgeState === 'syncing' || badgeState === 'partial'
+          ? colors.star
+          : 'rgba(0,0,0,0.55)';
+    const iconName =
+      badgeState === 'done'
+        ? 'cloud-done'
+        : badgeState === 'syncing'
+          ? 'cloud-upload'
+          : badgeState === 'partial'
+            ? 'warning'
+            : 'cloud-off';
+    const iconColor = badgeState === 'done' ? colors.onValid : '#ffffff';
+    return (
+      <View style={[styles.folderBackupPill, { backgroundColor: bg }]}>
+        <MaterialIcons name={iconName} size={14} color={iconColor} />
       </View>
-    ),
-    [backupEnabled, colors.valid, colors.onValid],
-  );
+    );
+  }, [badgeState, colors.valid, colors.onValid, colors.star]);
 
   return (
     <FolderGridCard
@@ -266,6 +369,8 @@ export const DeviceGalleryScreen: React.FC<DeviceGalleryScreenProps> = ({
   const [folderViewMode, setFolderViewMode] = useState<FolderViewMode>('grid');
   const [items, setItems] = useState<Asset[]>([]);
   const [ledger, setLedger] = useState<Record<string, BackupLedgerEntry>>({});
+  const [assetStatuses, setAssetStatuses] = useState<Record<string, BackupQueueStatus>>({});
+  const [folderStatsMap, setFolderStatsMap] = useState<Record<string, FolderBackupStats>>({});
   const [viewerIndex, setViewerIndex] = useState<number | null>(null);
   const [loading, setLoading] = useState(true);
   const [loadingMore, setLoadingMore] = useState(false);
@@ -466,19 +571,45 @@ export const DeviceGalleryScreen: React.FC<DeviceGalleryScreenProps> = ({
   useEffect(() => {
     const loadId = ++ledgerLoadIdRef.current;
     let active = true;
-    getDoneLedgerForAssetIds(items.map((item) => item.id))
-      .then((next) => {
-        if (active && loadId === ledgerLoadIdRef.current) setLedger(next);
+    const ids = items.map((item) => item.id);
+    const refreshStatuses = () => {
+      Promise.all([getDoneLedgerForAssetIds(ids), getAssetStatusForIds(ids)])
+        .then(([nextLedger, nextStatuses]) => {
+          if (active && loadId === ledgerLoadIdRef.current) {
+            setLedger(nextLedger);
+            setAssetStatuses(nextStatuses);
+          }
+        })
+        .catch((err) => {
+          if (active && loadId === ledgerLoadIdRef.current) {
+            setError(err instanceof Error ? err.message : 'Could not load backup status');
+          }
+        });
+    };
+
+    refreshStatuses();
+    const timer =
+      isActive && isBackupRunning && ids.length > 0
+        ? setInterval(refreshStatuses, 1500)
+        : null;
+
+    return () => {
+      active = false;
+      if (timer) clearInterval(timer);
+    };
+  }, [isActive, items, backupSettings.lastBackupAt, isBackupRunning, uploadStatus.active]);
+
+  useEffect(() => {
+    let active = true;
+    getFolderBackupStats()
+      .then((stats) => {
+        if (active) setFolderStatsMap(stats);
       })
-      .catch((err) => {
-        if (active && loadId === ledgerLoadIdRef.current) {
-          setError(err instanceof Error ? err.message : 'Could not load backup status');
-        }
-      });
+      .catch(() => {});
     return () => {
       active = false;
     };
-  }, [items, backupSettings.lastBackupAt, uploadStatus.active]);
+  }, [albums, backupSettings.lastBackupAt, isBackupRunning]);
 
   const handleSelectAlbum = useCallback((album: DeviceAlbum | null) => {
     setSelectedAlbum(album);
@@ -547,16 +678,30 @@ export const DeviceGalleryScreen: React.FC<DeviceGalleryScreenProps> = ({
   }, [hasMore, loading, loadingMore, loadAssets]);
 
   const renderMediaItem = useCallback(
-    ({ item }: { item: Asset }) => (
-      <DeviceMediaTile
-        asset={item}
-        backedUp={Boolean(ledger[item.id])}
-        size={tileSize}
-        colors={colors}
-        onPressId={handleOpenAssetById}
-      />
-    ),
-    [ledger, tileSize, colors, handleOpenAssetById],
+    ({ item }: { item: Asset }) => {
+      const qStatus = assetStatuses[item.id];
+      const tileStatus: 'done' | 'uploading' | 'pending' | 'failed' | undefined =
+        ledger[item.id] || qStatus === 'done'
+          ? 'done'
+          : qStatus === 'uploading'
+            ? 'uploading'
+            : qStatus === 'failed_permanent'
+              ? 'failed'
+              : qStatus === 'pending' || qStatus === 'deferred_icloud'
+                ? 'pending'
+                : undefined;
+
+      return (
+        <DeviceMediaTile
+          asset={item}
+          backupStatus={tileStatus}
+          size={tileSize}
+          colors={colors}
+          onPressId={handleOpenAssetById}
+        />
+      );
+    },
+    [ledger, assetStatuses, tileSize, colors, handleOpenAssetById],
   );
 
   const backupFolders = useMemo(
@@ -587,24 +732,42 @@ export const DeviceGalleryScreen: React.FC<DeviceGalleryScreenProps> = ({
   }, [backupSettings.enabled, updateBackupSettings]);
 
   const renderFolderGridItem = useCallback(
-    ({ item, index }: { item: DeviceAlbum; index: number }) => (
-      <DeviceFolderGridItem
-        folder={item}
-        cardWidth={folderCardWidth}
-        isRightCol={index % 2 === 1}
-        backupEnabled={isBackupFolderEnabled(
+    ({ item, index }: { item: DeviceAlbum; index: number }) => {
+      const enabled =
+        backupSettings.enabled &&
+        isBackupFolderEnabled(
           { id: item.album.id, title: item.title },
           backupSettings.includedAlbumIds,
           defaultIncludedIds,
-        )}
-        colors={colors}
-        onPress={handleSelectAlbum}
-      />
-    ),
+        );
+      const stats = folderStatsMap[item.album.id];
+      const badgeState = getFolderBackupBadgeState({
+        backupEnabled: enabled,
+        deviceAssetCount: item.assetCount,
+        initialScanDone: stats?.initialScanDone ?? false,
+        done: stats?.done ?? 0,
+        pending: stats?.pending ?? 0,
+        uploading: stats?.uploading ?? 0,
+        failed: stats?.failed ?? 0,
+      });
+
+      return (
+        <DeviceFolderGridItem
+          folder={item}
+          cardWidth={folderCardWidth}
+          isRightCol={index % 2 === 1}
+          badgeState={badgeState}
+          colors={colors}
+          onPress={handleSelectAlbum}
+        />
+      );
+    },
     [
       folderCardWidth,
+      backupSettings.enabled,
       backupSettings.includedAlbumIds,
       defaultIncludedIds,
+      folderStatsMap,
       colors,
       handleSelectAlbum,
     ],
@@ -772,26 +935,7 @@ export const DeviceGalleryScreen: React.FC<DeviceGalleryScreenProps> = ({
             </Pressable>
           ) : null}
           {cameraRollOnly ? (
-            <Pressable
-              accessibilityRole="button"
-              accessibilityLabel="Open settings"
-              onPress={onOpenSettings}
-              style={[styles.avatar, { backgroundColor: colors.primary }]}
-              hitSlop={6}
-            >
-              <Text style={[styles.avatarText, { color: colors.onPrimary }]}>{initials}</Text>
-              {backupSettings.enabled ? (
-                <View
-                  style={[
-                    styles.backupDot,
-                    {
-                      backgroundColor: isBackupRunning ? colors.star : colors.valid,
-                      borderColor: colors.background,
-                    },
-                  ]}
-                />
-              ) : null}
-            </Pressable>
+            <ProfileAvatarButton initials={initials} onPress={onOpenSettings} />
           ) : (
             <Pressable
               accessibilityRole="button"
@@ -881,7 +1025,9 @@ export const DeviceGalleryScreen: React.FC<DeviceGalleryScreenProps> = ({
             renderItem={renderFolderGridItem}
             extraData={{
               folderCardWidth,
+              backupEnabled: backupSettings.enabled,
               includedAlbumIds: backupSettings.includedAlbumIds,
+              folderStatsMap,
               colors,
             }}
             onRefresh={refreshFolders}
@@ -929,7 +1075,7 @@ export const DeviceGalleryScreen: React.FC<DeviceGalleryScreenProps> = ({
               numColumns={gridColumns}
               keyExtractor={(item) => item.id}
               renderItem={renderMediaItem}
-              extraData={{ ledger, tileSize, colors }}
+              extraData={{ ledger, assetStatuses, tileSize, colors }}
               onEndReached={loadMore}
               onEndReachedThreshold={0.5}
               onRefresh={() => loadAssets(true, true)}
@@ -1080,27 +1226,6 @@ const styles = StyleSheet.create({
     borderRadius: 17,
     alignItems: 'center',
     justifyContent: 'center',
-  },
-  avatar: {
-    width: 34,
-    height: 34,
-    borderRadius: 17,
-    alignItems: 'center',
-    justifyContent: 'center',
-    position: 'relative',
-  },
-  avatarText: {
-    fontSize: 15,
-    fontWeight: '700',
-  },
-  backupDot: {
-    position: 'absolute',
-    right: -1,
-    bottom: -1,
-    width: 11,
-    height: 11,
-    borderRadius: 6,
-    borderWidth: 2,
   },
   statusBanner: {
     flexDirection: 'row',

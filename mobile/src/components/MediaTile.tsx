@@ -1,10 +1,43 @@
 import { MaterialIcons } from '@expo/vector-icons';
 import { Image } from 'expo-image';
 import React, { useCallback, useMemo } from 'react';
-import { Pressable, StyleSheet, Text, View } from 'react-native';
+import { ActivityIndicator, Pressable, StyleSheet, Text, View } from 'react-native';
 import type { LuminaColors } from '../theme/tokens';
 import type { MediaKind, ThumbSize } from '../types/media';
 import { formatDuration } from '../utils/format';
+
+type TileBackupStatus = 'done' | 'uploading' | 'pending' | 'failed';
+
+const BackupStatusBadge = React.memo<{ status: TileBackupStatus }>(function BackupStatusBadge({
+  status,
+}) {
+  if (status === 'uploading') {
+    return (
+      <View style={[styles.backedUpBadge, styles.uploadingBadge]}>
+        <ActivityIndicator size={11} color="#ffffff" />
+      </View>
+    );
+  }
+  if (status === 'pending') {
+    return (
+      <View style={styles.backedUpBadge}>
+        <MaterialIcons name="cloud-queue" size={12} color="#ffffff" />
+      </View>
+    );
+  }
+  if (status === 'failed') {
+    return (
+      <View style={[styles.backedUpBadge, styles.failedBadge]}>
+        <MaterialIcons name="error-outline" size={12} color="#ffffff" />
+      </View>
+    );
+  }
+  return (
+    <View style={styles.backedUpBadge}>
+      <MaterialIcons name="cloud-done" size={12} color="#ffffff" />
+    </View>
+  );
+});
 
 interface MediaTileProps {
   id: string;
@@ -14,6 +47,7 @@ interface MediaTileProps {
   hasThumb: boolean;
   isFavorite?: boolean;
   backedUp?: boolean;
+  backupStatus?: 'done' | 'uploading' | 'pending' | 'failed';
   sizePx: number;
   thumbUrl: string | null;
   authHeaders?: Record<string, string>;
@@ -33,6 +67,7 @@ export const MediaTile = React.memo<MediaTileProps>(function MediaTile({
   hasThumb,
   isFavorite = false,
   backedUp = false,
+  backupStatus,
   sizePx,
   thumbUrl,
   authHeaders,
@@ -84,6 +119,8 @@ export const MediaTile = React.memo<MediaTileProps>(function MediaTile({
             style={styles.image}
             contentFit="cover"
             cachePolicy="memory-disk"
+            decodeFormat="rgb"
+            allowDownscaling
             transition={120}
             recyclingKey={`${id}-${thumbSize}`}
           />
@@ -110,10 +147,8 @@ export const MediaTile = React.memo<MediaTileProps>(function MediaTile({
           </View>
         ) : null}
 
-        {backedUp && !selectionMode ? (
-          <View style={styles.backedUpBadge}>
-            <MaterialIcons name="cloud-done" size={12} color="#ffffff" />
-          </View>
+        {(backupStatus ?? (backedUp ? 'done' : undefined)) && !selectionMode ? (
+          <BackupStatusBadge status={(backupStatus ?? 'done') as TileBackupStatus} />
         ) : null}
 
         {selectionMode ? (
@@ -193,6 +228,12 @@ const styles = StyleSheet.create({
     alignItems: 'center',
     justifyContent: 'center',
     backgroundColor: 'rgba(0,0,0,0.58)',
+  },
+  uploadingBadge: {
+    backgroundColor: 'rgba(26,115,232,0.88)',
+  },
+  failedBadge: {
+    backgroundColor: 'rgba(217,48,37,0.88)',
   },
   checkCircle: {
     position: 'absolute',

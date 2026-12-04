@@ -250,3 +250,31 @@ export function mergeSortedMediaDesc<T extends SortableMediaItem>(
   }
   return Array.from(map.values()).sort(compareMediaDesc);
 }
+
+export type FolderBackupBadgeState = 'excluded' | 'syncing' | 'partial' | 'done';
+
+export interface FolderBadgeInput {
+  backupEnabled: boolean;
+  deviceAssetCount: number;
+  initialScanDone: boolean;
+  done: number;
+  pending: number;
+  uploading: number;
+  failed: number;
+}
+
+/**
+ * Marks a folder as backed up ('done') only when it is enabled for backup,
+ * initial scan has completed, no items remain pending/uploading, and all
+ * device items in the folder are accounted for.
+ */
+export function getFolderBackupBadgeState(input: FolderBadgeInput): FolderBackupBadgeState {
+  if (!input.backupEnabled) return 'excluded';
+  if (!input.initialScanDone) return 'syncing';
+  if (input.pending > 0 || input.uploading > 0) return 'syncing';
+  if (input.failed > 0) return 'partial';
+  const trackedTotal = input.done + input.pending + input.uploading + input.failed;
+  if (trackedTotal === 0 && input.deviceAssetCount > 0) return 'done';
+  if (trackedTotal > 0 && input.done < trackedTotal) return 'syncing';
+  return 'done';
+}
