@@ -1,19 +1,15 @@
-apply plugin: 'com.android.library'
+plugins {
+  id 'com.android.library'
+  id 'expo-module-gradle-plugin'
+}
 
 group = 'expo.modules.luminabackup'
 version = '1.0.0'
-
-def expoModulesCorePlugin = new File(project(":expo-modules-core").projectDir.absolutePath, "ExpoModulesCorePlugin.gradle")
-apply from: expoModulesCorePlugin
-applyKotlinExpoModulesCorePlugin()
 
 android {
   namespace "expo.modules.luminabackup"
   defaultConfig {
     versionCode 1
     versionName "1.0.0"
-  }
-  lintOptions {
-    abortOnError false
   }
 }

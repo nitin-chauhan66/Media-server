@@ -40,13 +40,18 @@ public class LuminaBackupModule: Module {
     AsyncFunction("computeSha256BatchAsync") { (uriStrings: [String]) -> [String: String] in
       self.setCancelled(false)
       let group = DispatchGroup()
+      let semaphore = DispatchSemaphore(value: 3)
       let lock = NSLock()
       var results: [String: String] = [:]
 
       for uri in uriStrings {
         group.enter()
         self.hashQueue.async {
-          defer { group.leave() }
+          semaphore.wait()
+          defer {
+            semaphore.signal()
+            group.leave()
+          }
           if self.getCancelled() { return }
           if let digest = try? self.hashFileStreaming(uriString: uri) {
             lock.lock()
@@ -62,7 +67,12 @@ public class LuminaBackupModule: Module {
   }
 
   private func hashFileStreaming(uriString: String) throws -> String {
-    guard let url = URL(string: uriString), url.isFileURL else {
+    let url: URL
+    if let parsed = URL(string: uriString), parsed.isFileURL {
+      url = parsed
+    } else if uriString.hasPrefix("/") {
+      url = URL(fileURLWithPath: uriString)
+    } else {
       throw NSError(
         domain: "LuminaBackup",
         code: 1,
