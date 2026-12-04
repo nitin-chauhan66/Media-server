@@ -5,13 +5,15 @@ import { ApiError, LuminaClient, normalizeServerUrl } from '../api/client';
 import {
   cancelBackupCycle,
   runBackupCycle,
+  subscribeToMediaLibraryChanges,
   syncBackgroundBackupRegistration,
 } from '../services/backup';
+import { compareMediaDesc, mergeSortedMediaDesc } from '../services/backupCore';
+import { getQueueStats, markAssetDoneFromManualUpload } from '../storage/backupDb';
 import {
   clearSessionCaches,
   DEFAULT_BACKUP_SETTINGS,
   getAuthToken,
-  getBackupLedger,
   getBackupSettings,
   getCachedAlbums,
   getCachedMedia,
@@ -22,7 +24,6 @@ import {
   getThemePreference,
   isMediaCacheTruncated,
   setAuthToken,
-  setBackupLedger,
   setBackupSettings,
   setCachedAlbums,
   setCachedMedia,
@@ -84,7 +85,7 @@ export interface TransferStatusContextValue {
   syncError: string | null;
   uploadStatus: UploadStatus;
   backupSettings: BackupSettings;
-  backupProgress: BackupProgress;
+  isBackupRunning: boolean;
 }
 
 export interface AppActionsContextValue {
@@ -117,28 +118,15 @@ const ThemeContext = createContext<ThemeContextValue | null>(null);
 const AppAuthContext = createContext<AppAuthContextValue | null>(null);
 const LibraryContext = createContext<LibraryContextValue | null>(null);
 const TransferStatusContext = createContext<TransferStatusContextValue | null>(null);
+const BackupProgressContext = createContext<BackupProgress | null>(null);
 const AppActionsContext = createContext<AppActionsContextValue | null>(null);
 
 function sortMediaDesc(items: MediaItem[]): MediaItem[] {
-  return [...items].sort((a, b) => {
-    const tCmp = (b.taken_at || '').localeCompare(a.taken_at || '');
-    if (tCmp !== 0) return tCmp;
-    return (b.created_at || '').localeCompare(a.created_at || '');
-  });
+  return [...items].sort(compareMediaDesc);
 }
 
 function mergeDeltaMedia(existing: MediaItem[], incoming: MediaItem[], deletedIds: string[]): MediaItem[] {
-  const map = new Map<string, MediaItem>();
-  for (const item of existing) {
-    map.set(item.id, item);
-  }
-  for (const delId of deletedIds) {
-    map.delete(delId);
-  }
-  for (const item of incoming) {
-    map.set(item.id, item);
-  }
-  return sortMediaDesc(Array.from(map.values()));
+  return mergeSortedMediaDesc(existing, incoming, deletedIds);
 }
 
 export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children }) => {
@@ -195,23 +183,43 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
   }, []);
 
   const runBackup = useCallback(
-    async (forceManual = false) => {
+    async (forceManual = false, quickScanOnly = false) => {
+      const pendingItems: MediaItem[] = [];
+      let flushTimer: ReturnType<typeof setTimeout> | null = null;
+
+      const flushUploadedItems = () => {
+        if (flushTimer) {
+          clearTimeout(flushTimer);
+          flushTimer = null;
+        }
+        if (pendingItems.length === 0) return;
+        const batch = pendingItems.splice(0, pendingItems.length);
+        const next = mergeDeltaMedia(allMediaRef.current, batch, []);
+        commitMedia(next, false);
+        setCachedMedia(next).catch(() => {});
+      };
+
       try {
         const res = await runBackupCycle({
           forceManual,
           drainRemaining: true,
+          quickScanOnly,
           onProgress: setBackupProgress,
           onItemUploaded: (item) => {
-            const next = mergeDeltaMedia(allMediaRef.current, [item], []);
-            commitMedia(next);
+            pendingItems.push(item);
+            if (!flushTimer) {
+              flushTimer = setTimeout(flushUploadedItems, 1500);
+            }
           },
         });
+        flushUploadedItems();
         const latest = await getBackupSettings();
         backupSettingsRef.current = latest;
         setBackupSettingsState(latest);
         setBackupProgress(res);
         return res;
       } catch (err) {
+        flushUploadedItems();
         const progress: BackupProgress = {
           running: false,
           phase: 'error',
@@ -419,6 +427,21 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
             setUser(freshUser);
             await setCachedUser(freshUser);
             await refreshLibrary(cacheTruncated);
+            if (bSettings.enabled) {
+              const stats = await getQueueStats().catch(() => null);
+              if (stats && mounted) {
+                setBackupProgress((prev) =>
+                  prev.running
+                    ? prev
+                    : {
+                        ...prev,
+                        pendingCount: stats.pending,
+                        failedCount: stats.failedPermanent,
+                        doneCount: stats.done,
+                      },
+                );
+              }
+            }
             await syncBackgroundBackupRegistration(bSettings.enabled);
             if (bSettings.enabled) await runBackup(false);
           } catch (err) {
@@ -445,12 +468,22 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
       if (nextState === 'active' && user && clientRef.current.getToken()) {
         refreshLibrary(false);
         if (backupSettings.enabled) {
-          void runBackup(false);
+          setTimeout(() => {
+            void runBackup(false);
+          }, 400);
         }
       }
     });
     return () => sub.remove();
   }, [user, backupSettings.enabled, refreshLibrary, runBackup]);
+
+  // Trigger quick incremental backup when new media arrives on device
+  useEffect(() => {
+    if (!user || !backupSettings.enabled) return;
+    return subscribeToMediaLibraryChanges(() => {
+      void runBackup(false, true);
+    });
+  }, [user, backupSettings.enabled, runBackup]);
 
   const connectAndSignIn = useCallback(
     async ({
@@ -685,7 +718,6 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
     }
 
     const assets = result.assets;
-    const backupLedger = await getBackupLedger();
     setUploadStatus({
       active: true,
       completed: 0,
@@ -696,7 +728,6 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
 
     let uploaded = 0;
     let failed = 0;
-    let ledgerChanged = false;
     let ledgerError: unknown = null;
     const newItems: MediaItem[] = [];
 
@@ -723,12 +754,15 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
         newItems.push(item);
         uploaded += 1;
         if (asset.assetId) {
-          backupLedger[asset.assetId] = {
-            sha256: item.sha256,
-            serverMediaId: item.id,
-            backedUpAt: new Date().toISOString(),
-          };
-          ledgerChanged = true;
+          try {
+            await markAssetDoneFromManualUpload({
+              assetId: asset.assetId,
+              sha256: item.sha256,
+              serverMediaId: item.id,
+            });
+          } catch (err) {
+            ledgerError = err;
+          }
         }
       } catch (err) {
         if (err instanceof ApiError && err.status === 401) {
@@ -757,14 +791,6 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
       total: assets.length,
       currentFraction: 1,
     });
-
-    if (ledgerChanged) {
-      try {
-        await setBackupLedger(backupLedger);
-      } catch (err) {
-        ledgerError = err;
-      }
-    }
 
     if (ledgerError) {
       throw new Error(
@@ -842,9 +868,9 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
       syncError,
       uploadStatus,
       backupSettings,
-      backupProgress,
+      isBackupRunning: backupProgress.running,
     }),
-    [systemSpecs, syncing, syncError, uploadStatus, backupSettings, backupProgress],
+    [systemSpecs, syncing, syncError, uploadStatus, backupSettings, backupProgress.running],
   );
 
   const actionsValue = useMemo<AppActionsContextValue>(
@@ -898,7 +924,9 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
         <AppActionsContext.Provider value={actionsValue}>
           <LibraryContext.Provider value={libraryValue}>
             <TransferStatusContext.Provider value={transferValue}>
-              {children}
+              <BackupProgressContext.Provider value={backupProgress}>
+                {children}
+              </BackupProgressContext.Provider>
             </TransferStatusContext.Provider>
           </LibraryContext.Provider>
         </AppActionsContext.Provider>
@@ -930,6 +958,10 @@ export function useTransferStatus(): TransferStatusContextValue {
   return requireContext(useContext(TransferStatusContext), 'useTransferStatus');
 }
 
+export function useBackupProgress(): BackupProgress {
+  return requireContext(useContext(BackupProgressContext), 'useBackupProgress');
+}
+
 export function useAppActions(): AppActionsContextValue {
   return requireContext(useContext(AppActionsContext), 'useAppActions');
 }
@@ -939,12 +971,14 @@ export function useApp() {
   const auth = useAppAuth();
   const library = useLibrary();
   const status = useTransferStatus();
+  const backupProgress = useBackupProgress();
   const actions = useAppActions();
   return {
     ...theme,
     ...auth,
     ...library,
     ...status,
+    backupProgress,
     ...actions,
   };
 }

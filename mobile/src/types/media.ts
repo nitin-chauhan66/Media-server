@@ -139,4 +139,7 @@ export interface BackupProgress {
   skipped: number;
   hasMore?: boolean;
   currentFile?: string;
+  pendingCount?: number;
+  failedCount?: number;
+  doneCount?: number;
 }

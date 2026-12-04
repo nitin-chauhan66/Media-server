@@ -50,6 +50,7 @@ import type { BackupLedgerEntry } from '../storage/store';
 import type { LuminaColors } from '../theme/tokens';
 import type { MediaItem } from '../types/media';
 import { formatBytes, formatDuration, formatFullDateTime } from '../utils/format';
+import { getCachedVideoThumbSync } from '../utils/videoThumbs';
 import { AlbumPickerModal } from './AlbumPickerModal';
 
 interface MediaViewerModalProps {
@@ -507,7 +508,7 @@ export const MediaViewerModal: React.FC<MediaViewerModalProps> = ({
   const { colors } = useTheme();
   const { client } = useAppAuth();
   const { activeMedia } = useLibrary();
-  const { backupProgress } = useTransferStatus();
+  const { isBackupRunning } = useTransferStatus();
   const {
     toggleFavorite,
     batchTrash,
@@ -733,7 +734,7 @@ export const MediaViewerModal: React.FC<MediaViewerModalProps> = ({
   }, [currentCloudItem, busyAction, handleDownloadToTemp, cleanupLastTempFile]);
 
   const handleBackupNow = useCallback(async () => {
-    if (backupProgress.running || busyAction) return;
+    if (isBackupRunning || busyAction) return;
     setBusyAction('Backing up...');
     try {
       await triggerBackup(true);
@@ -742,7 +743,7 @@ export const MediaViewerModal: React.FC<MediaViewerModalProps> = ({
     } finally {
       setBusyAction(null);
     }
-  }, [backupProgress.running, busyAction, triggerBackup]);
+  }, [isBackupRunning, busyAction, triggerBackup]);
 
   const handleTrashOrRestore = useCallback(async () => {
     if (!currentCloudItem) return;
@@ -937,6 +938,7 @@ export const MediaViewerModal: React.FC<MediaViewerModalProps> = ({
             screenW={screenW}
             screenH={screenH}
             videoUri={details.info.uri}
+            posterUri={getCachedVideoThumbSync(entry.id) ?? undefined}
             onSingleTap={toggleChrome}
             onDismiss={onClose}
             backdropOpacity={backdropOpacity}

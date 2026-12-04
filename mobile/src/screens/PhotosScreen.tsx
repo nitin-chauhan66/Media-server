@@ -2,7 +2,9 @@ import { MaterialIcons } from '@expo/vector-icons';
 import React, { useCallback, useState } from 'react';
 import { ActivityIndicator, Alert, Pressable, StyleSheet, Text, View } from 'react-native';
 import { useSafeAreaInsets } from 'react-native-safe-area-context';
+import { BackupProgressBanner } from '../components/BackupProgressBanner';
 import { LuminaLogo } from '../components/LuminaLogo';
+import { ProfileAvatarButton } from '../components/ProfileAvatarButton';
 import { MediaTimelineGrid } from '../components/MediaTimelineGrid';
 import { DeviceGalleryScreen } from './DeviceGalleryScreen';
 import {
@@ -26,7 +28,7 @@ export const PhotosScreen: React.FC<PhotosScreenProps> = ({ onOpenSettings, isAc
   const { colors } = useTheme();
   const { user } = useAppAuth();
   const { activeMedia, gridColumns, setGridColumns } = useLibrary();
-  const { syncing, syncError, uploadStatus, backupSettings, backupProgress } = useTransferStatus();
+  const { syncing, syncError, uploadStatus } = useTransferStatus();
   const { refreshLibrary, pickAndUploadMedia } = useAppActions();
   const insets = useSafeAreaInsets();
 
@@ -120,24 +122,7 @@ export const PhotosScreen: React.FC<PhotosScreenProps> = ({ onOpenSettings, isAc
             <MaterialIcons name="add-photo-alternate" size={20} color={colors.primary} />
           </Pressable>
 
-          <Pressable
-            onPress={onOpenSettings}
-            style={[styles.avatar, { backgroundColor: colors.primary }]}
-            hitSlop={6}
-          >
-            <Text style={[styles.avatarText, { color: colors.onPrimary }]}>{initials}</Text>
-            {backupSettings.enabled ? (
-              <View
-                style={[
-                  styles.backupDot,
-                  {
-                    backgroundColor: backupProgress.running ? colors.star : colors.valid,
-                    borderColor: colors.background,
-                  },
-                ]}
-              />
-            ) : null}
-          </Pressable>
+          <ProfileAvatarButton initials={initials} onPress={onOpenSettings} />
         </View>
       </View>
 
@@ -150,16 +135,6 @@ export const PhotosScreen: React.FC<PhotosScreenProps> = ({ onOpenSettings, isAc
             ({Math.round(uploadStatus.currentFraction * 100)}%)
           </Text>
         </View>
-      ) : backupProgress.running ? (
-        <View style={[styles.statusBanner, { backgroundColor: colors.secondaryContainer }]}>
-          <ActivityIndicator size="small" color={colors.onSecondaryContainer} />
-          <Text
-            style={[styles.statusText, { color: colors.onSecondaryContainer }]}
-            numberOfLines={1}
-          >
-            {backupProgress.message}
-          </Text>
-        </View>
       ) : syncError ? (
         <Pressable
           onPress={() => refreshLibrary(false)}
@@ -170,7 +145,9 @@ export const PhotosScreen: React.FC<PhotosScreenProps> = ({ onOpenSettings, isAc
             Offline / Sync error: {syncError} (tap to retry)
           </Text>
         </Pressable>
-      ) : null}
+      ) : (
+        <BackupProgressBanner />
+      )}
 
       <MediaTimelineGrid
         items={activeMedia}
@@ -230,27 +207,6 @@ const styles = StyleSheet.create({
     borderRadius: 17,
     alignItems: 'center',
     justifyContent: 'center',
-  },
-  avatar: {
-    width: 34,
-    height: 34,
-    borderRadius: 17,
-    alignItems: 'center',
-    justifyContent: 'center',
-    position: 'relative',
-  },
-  avatarText: {
-    fontSize: 14,
-    fontWeight: '700',
-  },
-  backupDot: {
-    position: 'absolute',
-    right: -1,
-    bottom: -1,
-    width: 11,
-    height: 11,
-    borderRadius: 6,
-    borderWidth: 2,
   },
   statusBanner: {
     flexDirection: 'row',

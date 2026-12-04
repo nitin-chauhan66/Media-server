@@ -1,4 +1,8 @@
-name: Build Android APK (EAS Local)
+name: Build Mobile Apps (Android & iOS)
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.event.pull_request.number || github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
 on:
   push:
@@ -84,5 +88,64 @@ jobs:
         with:
           name: lumina-photos-android-${{ github.run_number }}
           path: mobile/build/lumina-photos-*.apk
+          if-no-files-found: error
+          retention-days: 14
+
+  build-ios:
+    name: Build iOS App
+    runs-on: macos-latest
+    defaults:
+      run:
+        working-directory: mobile
+    env:
+      IOS_PROFILE: ${{ github.event_name == 'workflow_dispatch' && inputs.profile || 'preview' }}
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v6
+
+      - name: Setup Node.js
+        uses: actions/setup-node@v7
+        with:
+          node-version: "22"
+          cache: npm
+          cache-dependency-path: mobile/package-lock.json
+
+      - name: Setup Expo and EAS
+        uses: expo/expo-github-action@v9
+        with:
+          eas-version: latest
+          eas-cache: false
+          token: ${{ secrets.EXPO_TOKEN }}
+
+      - name: Install dependencies
+        run: npm ci
+
+      - name: Typecheck and test
+        run: |
+          npm run typecheck
+          npm test
+
+      - name: Build iOS app locally
+        run: |
+          mkdir -p build
+          if [ "$IOS_PROFILE" = "production" ]; then
+            OUT_EXT="ipa"
+          else
+            OUT_EXT="tar.gz"
+          fi
+          eas build \
+            --platform ios \
+            --profile "$IOS_PROFILE" \
+            --local \
+            --output "$GITHUB_WORKSPACE/mobile/build/lumina-photos-$IOS_PROFILE.$OUT_EXT" \
+            --non-interactive \
+            --freeze-credentials
+
+      - name: Upload iOS artifact
+        uses: actions/upload-artifact@v7
+        with:
+          name: lumina-photos-ios-${{ github.run_number }}
+          path: mobile/build/lumina-photos-*.*
           if-no-files-found: error
           retention-days: 14
