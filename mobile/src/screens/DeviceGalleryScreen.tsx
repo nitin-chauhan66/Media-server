@@ -25,6 +25,7 @@ import {
 import { useSafeAreaInsets } from 'react-native-safe-area-context';
 import { Gesture, GestureDetector } from 'react-native-gesture-handler';
 import { runOnJS, useSharedValue } from 'react-native-reanimated';
+import { BackupProgressBanner } from '../components/BackupProgressBanner';
 import { FolderGridCard } from '../components/FolderGridCard';
 import { LuminaLogo } from '../components/LuminaLogo';
 import { MediaTile } from '../components/MediaTile';
@@ -36,7 +37,8 @@ import {
   useTheme,
   useTransferStatus,
 } from '../context/AppContext';
-import { getBackupLedger, type BackupLedgerEntry } from '../storage/store';
+import { getDoneLedgerForAssetIds } from '../storage/backupDb';
+import { type BackupLedgerEntry } from '../storage/store';
 import type { LuminaColors } from '../theme/tokens';
 import type { GridDensity } from '../types/media';
 import {
@@ -250,7 +252,7 @@ export const DeviceGalleryScreen: React.FC<DeviceGalleryScreenProps> = ({
   const { colors } = useTheme();
   const { user } = useAppAuth();
   const { gridColumns, setGridColumns } = useLibrary();
-  const { backupSettings, backupProgress, uploadStatus } = useTransferStatus();
+  const { backupSettings, isBackupRunning, uploadStatus } = useTransferStatus();
   const { updateBackupSettings } = useAppActions();
   const insets = useSafeAreaInsets();
   const { width } = useWindowDimensions();
@@ -464,7 +466,7 @@ export const DeviceGalleryScreen: React.FC<DeviceGalleryScreenProps> = ({
   useEffect(() => {
     const loadId = ++ledgerLoadIdRef.current;
     let active = true;
-    getBackupLedger()
+    getDoneLedgerForAssetIds(items.map((item) => item.id))
       .then((next) => {
         if (active && loadId === ledgerLoadIdRef.current) setLedger(next);
       })
@@ -476,7 +478,7 @@ export const DeviceGalleryScreen: React.FC<DeviceGalleryScreenProps> = ({
     return () => {
       active = false;
     };
-  }, [backupSettings.lastBackupAt, backupProgress.running, uploadStatus.active]);
+  }, [items, backupSettings.lastBackupAt, uploadStatus.active]);
 
   const handleSelectAlbum = useCallback((album: DeviceAlbum | null) => {
     setSelectedAlbum(album);
@@ -783,7 +785,7 @@ export const DeviceGalleryScreen: React.FC<DeviceGalleryScreenProps> = ({
                   style={[
                     styles.backupDot,
                     {
-                      backgroundColor: backupProgress.running ? colors.star : colors.valid,
+                      backgroundColor: isBackupRunning ? colors.star : colors.valid,
                       borderColor: colors.background,
                     },
                   ]}
@@ -812,17 +814,9 @@ export const DeviceGalleryScreen: React.FC<DeviceGalleryScreenProps> = ({
             ({Math.round(uploadStatus.currentFraction * 100)}%)
           </Text>
         </View>
-      ) : backupProgress.running ? (
-        <View style={[styles.statusBanner, { backgroundColor: colors.secondaryContainer }]}>
-          <ActivityIndicator size="small" color={colors.onSecondaryContainer} />
-          <Text
-            style={[styles.statusText, { color: colors.onSecondaryContainer }]}
-            numberOfLines={1}
-          >
-            {backupProgress.message}
-          </Text>
-        </View>
-      ) : null}
+      ) : (
+        <BackupProgressBanner />
+      )}
 
       {error ? (
         <View style={[styles.errorBanner, { backgroundColor: colors.errorContainer }]}>

@@ -19,6 +19,7 @@ import { useSafeAreaInsets } from 'react-native-safe-area-context';
 import {
   useAppActions,
   useAppAuth,
+  useBackupProgress,
   useLibrary,
   useTheme,
   useTransferStatus,
@@ -35,7 +36,8 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({ visible, onClose }
   const { colors, themePref, setThemePref } = useTheme();
   const { user, serverUrl, client } = useAppAuth();
   const { gridColumns, setGridColumns } = useLibrary();
-  const { backupSettings, backupProgress, systemSpecs } = useTransferStatus();
+  const { backupSettings, systemSpecs } = useTransferStatus();
+  const backupProgress = useBackupProgress();
   const { updateBackupSettings, triggerBackup, refreshSpecs, refreshLibrary, updateServerUrl, signOut } =
     useAppActions();
   const insets = useSafeAreaInsets();
@@ -315,12 +317,22 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({ visible, onClose }
             <View style={styles.backupFooter}>
               <View style={{ flex: 1 }}>
                 <Text style={[styles.rowTitle, { color: colors.onSurface }]}>
-                  {backupProgress.running ? backupProgress.message : 'Backup status'}
+                  {backupProgress.running
+                    ? backupProgress.message
+                    : backupProgress.phase === 'paused' || backupProgress.phase === 'error'
+                      ? backupProgress.message
+                      : 'Backup status'}
                 </Text>
                 <Text style={[styles.rowSub, { color: colors.onSurfaceVariant }]}>
                   {backupSettings.lastBackupAt
                     ? `Last run: ${formatFullDateTime(backupSettings.lastBackupAt)} (${backupSettings.lastUploadedCount} uploaded, ${backupSettings.lastSkippedCount} skipped)`
                     : 'Not run yet'}
+                  {typeof backupProgress.pendingCount === 'number' && backupProgress.pendingCount > 0
+                    ? ` • ${backupProgress.pendingCount} pending`
+                    : ''}
+                  {typeof backupProgress.failedCount === 'number' && backupProgress.failedCount > 0
+                    ? ` • ${backupProgress.failedCount} failed`
+                    : ''}
                 </Text>
               </View>
               <Pressable

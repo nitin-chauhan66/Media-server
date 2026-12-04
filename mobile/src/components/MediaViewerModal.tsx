@@ -507,7 +507,7 @@ export const MediaViewerModal: React.FC<MediaViewerModalProps> = ({
   const { colors } = useTheme();
   const { client } = useAppAuth();
   const { activeMedia } = useLibrary();
-  const { backupProgress } = useTransferStatus();
+  const { isBackupRunning } = useTransferStatus();
   const {
     toggleFavorite,
     batchTrash,
@@ -733,7 +733,7 @@ export const MediaViewerModal: React.FC<MediaViewerModalProps> = ({
   }, [currentCloudItem, busyAction, handleDownloadToTemp, cleanupLastTempFile]);
 
   const handleBackupNow = useCallback(async () => {
-    if (backupProgress.running || busyAction) return;
+    if (isBackupRunning || busyAction) return;
     setBusyAction('Backing up...');
     try {
       await triggerBackup(true);
@@ -742,7 +742,7 @@ export const MediaViewerModal: React.FC<MediaViewerModalProps> = ({
     } finally {
       setBusyAction(null);
     }
-  }, [backupProgress.running, busyAction, triggerBackup]);
+  }, [isBackupRunning, busyAction, triggerBackup]);
 
   const handleTrashOrRestore = useCallback(async () => {
     if (!currentCloudItem) return;

@@ -2,6 +2,7 @@ import { MaterialIcons } from '@expo/vector-icons';
 import React, { useCallback, useState } from 'react';
 import { ActivityIndicator, Alert, Pressable, StyleSheet, Text, View } from 'react-native';
 import { useSafeAreaInsets } from 'react-native-safe-area-context';
+import { BackupProgressBanner } from '../components/BackupProgressBanner';
 import { LuminaLogo } from '../components/LuminaLogo';
 import { MediaTimelineGrid } from '../components/MediaTimelineGrid';
 import { DeviceGalleryScreen } from './DeviceGalleryScreen';
@@ -26,7 +27,7 @@ export const PhotosScreen: React.FC<PhotosScreenProps> = ({ onOpenSettings, isAc
   const { colors } = useTheme();
   const { user } = useAppAuth();
   const { activeMedia, gridColumns, setGridColumns } = useLibrary();
-  const { syncing, syncError, uploadStatus, backupSettings, backupProgress } = useTransferStatus();
+  const { syncing, syncError, uploadStatus, backupSettings, isBackupRunning } = useTransferStatus();
   const { refreshLibrary, pickAndUploadMedia } = useAppActions();
   const insets = useSafeAreaInsets();
 
@@ -131,7 +132,7 @@ export const PhotosScreen: React.FC<PhotosScreenProps> = ({ onOpenSettings, isAc
                 style={[
                   styles.backupDot,
                   {
-                    backgroundColor: backupProgress.running ? colors.star : colors.valid,
+                    backgroundColor: isBackupRunning ? colors.star : colors.valid,
                     borderColor: colors.background,
                   },
                 ]}
@@ -150,16 +151,6 @@ export const PhotosScreen: React.FC<PhotosScreenProps> = ({ onOpenSettings, isAc
             ({Math.round(uploadStatus.currentFraction * 100)}%)
           </Text>
         </View>
-      ) : backupProgress.running ? (
-        <View style={[styles.statusBanner, { backgroundColor: colors.secondaryContainer }]}>
-          <ActivityIndicator size="small" color={colors.onSecondaryContainer} />
-          <Text
-            style={[styles.statusText, { color: colors.onSecondaryContainer }]}
-            numberOfLines={1}
-          >
-            {backupProgress.message}
-          </Text>
-        </View>
       ) : syncError ? (
         <Pressable
           onPress={() => refreshLibrary(false)}
@@ -170,7 +161,9 @@ export const PhotosScreen: React.FC<PhotosScreenProps> = ({ onOpenSettings, isAc
             Offline / Sync error: {syncError} (tap to retry)
           </Text>
         </Pressable>
-      ) : null}
+      ) : (
+        <BackupProgressBanner />
+      )}
 
       <MediaTimelineGrid
         items={activeMedia}
