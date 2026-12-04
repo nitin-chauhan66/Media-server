@@ -8,50 +8,54 @@ import { formatDuration } from '../utils/format';
 
 interface MediaTileProps {
   id: string;
-  sha256: string;
+  sha256?: string;
   kind: MediaKind;
-  durationSecs: number | null;
+  durationSecs?: number | null;
   hasThumb: boolean;
-  isFavorite: boolean;
+  isFavorite?: boolean;
+  backedUp?: boolean;
   sizePx: number;
-  thumbUrl: string;
-  authHeaders: Record<string, string>;
-  thumbSize: ThumbSize;
-  selected: boolean;
-  selectionMode: boolean;
+  thumbUrl: string | null;
+  authHeaders?: Record<string, string>;
+  thumbSize?: ThumbSize;
+  selected?: boolean;
+  selectionMode?: boolean;
   colors: LuminaColors;
   onPressId: (id: string) => void;
-  onLongPressId: (id: string) => void;
+  onLongPressId?: (id: string) => void;
 }
 
 export const MediaTile = React.memo<MediaTileProps>(function MediaTile({
   id,
   sha256,
   kind,
-  durationSecs,
+  durationSecs = null,
   hasThumb,
-  isFavorite,
+  isFavorite = false,
+  backedUp = false,
   sizePx,
   thumbUrl,
   authHeaders,
-  thumbSize,
-  selected,
-  selectionMode,
+  thumbSize = 'sm',
+  selected = false,
+  selectionMode = false,
   colors,
   onPressId,
   onLongPressId,
 }) {
   const handlePress = useCallback(() => onPressId(id), [onPressId, id]);
-  const handleLongPress = useCallback(() => onLongPressId(id), [onLongPressId, id]);
+  const handleLongPress = useCallback(() => {
+    onLongPressId?.(id);
+  }, [onLongPressId, id]);
 
-  const imageSource = useMemo(
-    () => ({
+  const imageSource = useMemo(() => {
+    if (!thumbUrl) return null;
+    return {
       uri: thumbUrl,
-      headers: authHeaders,
-      cacheKey: `${sha256}-${thumbSize}`,
-    }),
-    [thumbUrl, authHeaders, sha256, thumbSize],
-  );
+      ...(authHeaders ? { headers: authHeaders } : {}),
+      ...(sha256 ? { cacheKey: `${sha256}-${thumbSize}` } : {}),
+    };
+  }, [thumbUrl, authHeaders, sha256, thumbSize]);
 
   const cellStyle = useMemo(
     () => [
@@ -74,7 +78,7 @@ export const MediaTile = React.memo<MediaTileProps>(function MediaTile({
       style={cellStyle}
     >
       <View style={[styles.inner, selected && styles.innerSelected]}>
-        {hasThumb ? (
+        {hasThumb && imageSource ? (
           <Image
             source={imageSource}
             style={styles.image}
@@ -103,6 +107,12 @@ export const MediaTile = React.memo<MediaTileProps>(function MediaTile({
         {isFavorite && !selectionMode ? (
           <View style={styles.favBadge}>
             <MaterialIcons name="star" size={13} color="#fbbc04" />
+          </View>
+        ) : null}
+
+        {backedUp && !selectionMode ? (
+          <View style={styles.backedUpBadge}>
+            <MaterialIcons name="cloud-done" size={12} color="#ffffff" />
           </View>
         ) : null}
 
@@ -172,6 +182,17 @@ const styles = StyleSheet.create({
     borderRadius: 10,
     borderCurve: 'continuous',
     padding: 2,
+  },
+  backedUpBadge: {
+    position: 'absolute',
+    right: 6,
+    bottom: 6,
+    width: 20,
+    height: 20,
+    borderRadius: 10,
+    alignItems: 'center',
+    justifyContent: 'center',
+    backgroundColor: 'rgba(0,0,0,0.58)',
   },
   checkCircle: {
     position: 'absolute',

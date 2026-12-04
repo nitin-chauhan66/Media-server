@@ -1,25 +1,21 @@
 import { MaterialIcons } from '@expo/vector-icons';
 import { FlashList } from '@shopify/flash-list';
-import { Image } from 'expo-image';
+import * as Haptics from 'expo-haptics';
 import {
   Album,
   Asset,
   AssetField,
   MediaType,
   Query,
-  type AssetInfo,
   getPermissionsAsync,
   requestPermissionsAsync,
 } from 'expo-media-library';
-import { useVideoPlayer, VideoView } from 'expo-video';
-import React, { useCallback, useEffect, useRef, useState } from 'react';
+import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import {
-  AppState,
   ActivityIndicator,
+  AppState,
   Linking,
-  Modal,
   Pressable,
-  ScrollView,
   StyleSheet,
   Switch,
   Text,
@@ -27,9 +23,22 @@ import {
   useWindowDimensions,
 } from 'react-native';
 import { useSafeAreaInsets } from 'react-native-safe-area-context';
-import { useAppActions, useLibrary, useTheme, useTransferStatus } from '../context/AppContext';
+import { Gesture, GestureDetector } from 'react-native-gesture-handler';
+import { runOnJS, useSharedValue } from 'react-native-reanimated';
+import { FolderGridCard } from '../components/FolderGridCard';
+import { LuminaLogo } from '../components/LuminaLogo';
+import { MediaTile } from '../components/MediaTile';
+import { MediaViewerModal } from '../components/MediaViewerModal';
+import {
+  useAppActions,
+  useAppAuth,
+  useLibrary,
+  useTheme,
+  useTransferStatus,
+} from '../context/AppContext';
 import { getBackupLedger, type BackupLedgerEntry } from '../storage/store';
 import type { LuminaColors } from '../theme/tokens';
+import type { GridDensity } from '../types/media';
 import {
   getDefaultBackupFolderIds,
   isBackupFolderEnabled,
@@ -38,118 +47,190 @@ import {
 
 const PAGE_SIZE = 72;
 const GRID_GAP = 2;
+const DENSITIES: GridDensity[] = [2, 3, 4, 5];
 
 interface DeviceAlbum {
   album: Album;
   title: string;
   assetCount: number;
+  coverUri: string | null;
 }
 
-interface DeviceMediaTileProps {
-  asset: Asset;
-  backedUp: boolean;
-  size: number;
-  colors: LuminaColors;
-  onPress: (asset: Asset) => void;
-}
+type FolderViewMode = 'grid' | 'list';
 
 async function getDeviceAlbums(): Promise<DeviceAlbum[]> {
   const deviceAlbums = await Album.getAll();
   const details = await Promise.all(
-    deviceAlbums.map(async (album) => ({
-      album,
-      title: await album.getTitle(),
-      assetCount: await album.getAssetCount(),
-    })),
+    deviceAlbums.map(async (album) => {
+      const [title, assetCount, latestAssets] = await Promise.all([
+        album.getTitle(),
+        album.getAssetCount(),
+        new Query()
+          .album(album)
+          .within(AssetField.MEDIA_TYPE, [MediaType.IMAGE, MediaType.VIDEO])
+          .orderBy({ key: AssetField.CREATION_TIME, ascending: false })
+          .limit(1)
+          .exe()
+          .catch(() => [] as Asset[]),
+      ]);
+      const coverUri = latestAssets[0]
+        ? await latestAssets[0].getUri().catch(() => null)
+        : null;
+      return {
+        album,
+        title,
+        assetCount,
+        coverUri,
+      };
+    }),
   );
   return details.sort((a, b) => a.title.localeCompare(b.title));
 }
 
-const DeviceMediaTile = React.memo<DeviceMediaTileProps>(function DeviceMediaTile({
-  asset,
-  backedUp,
-  size,
-  colors,
-  onPress,
-}) {
+const DeviceMediaTile = React.memo<{
+  asset: Asset;
+  backedUp: boolean;
+  size: number;
+  colors: LuminaColors;
+  onPressId: (id: string) => void;
+}>(function DeviceMediaTile({ asset, backedUp, size, colors, onPressId }) {
   const [mediaSource, setMediaSource] = useState<{
     id: string;
     uri: string | null;
     isVideo: boolean;
+    durationSecs: number | null;
   } | null>(null);
   const uri = mediaSource?.id === asset.id ? mediaSource.uri : null;
   const isVideo = mediaSource?.id === asset.id && mediaSource.isVideo;
+  const durationSecs = mediaSource?.id === asset.id ? mediaSource.durationSecs : null;
 
   useEffect(() => {
     let active = true;
     asset
       .getMediaType()
-      .then(async (mediaType) => ({
-        uri: await asset.getUri(),
-        isVideo: mediaType === MediaType.VIDEO,
-      }))
+      .then(async (mediaType) => {
+        const video = mediaType === MediaType.VIDEO;
+        const [resolvedUri, duration] = await Promise.all([
+          asset.getUri(),
+          video ? asset.getDuration().catch(() => null) : Promise.resolve(null),
+        ]);
+        return {
+          uri: resolvedUri,
+          isVideo: video,
+          durationSecs: duration,
+        };
+      })
       .then((source) => {
         if (active) setMediaSource({ id: asset.id, ...source });
       })
       .catch(() => {
-        if (active) setMediaSource({ id: asset.id, uri: null, isVideo: false });
+        if (active) setMediaSource({ id: asset.id, uri: null, isVideo: false, durationSecs: null });
       });
     return () => {
       active = false;
     };
   }, [asset]);
 
+  const tileWrapStyle = useMemo(
+    () => ({ marginRight: GRID_GAP, marginBottom: GRID_GAP }),
+    [],
+  );
+
   return (
-    <Pressable
-      accessibilityRole="button"
-      accessibilityLabel={backedUp ? 'Backed up photo or video' : 'Not backed up photo or video'}
-      accessibilityHint="Open this item"
-      onPress={() => onPress(asset)}
-      style={[styles.tile, { width: size, height: size, backgroundColor: colors.placeholder }]}
-    >
-      {uri ? (
-        isVideo ? (
-          <View style={[styles.tileFallback, { backgroundColor: colors.surfaceContainer }]}>
-            <MaterialIcons name="videocam" size={24} color={colors.onSurfaceVariant} />
-          </View>
-        ) : (
-          <Image
-            source={{ uri }}
-            style={styles.tileImage}
-            contentFit="cover"
-            cachePolicy="memory-disk"
-            recyclingKey={asset.id}
-          />
-        )
-      ) : (
-        <View style={[styles.tileFallback, { backgroundColor: colors.surfaceContainer }]}>
-          <MaterialIcons
-            name={isVideo ? 'videocam' : 'photo'}
-            size={24}
-            color={colors.onSurfaceVariant}
-          />
-        </View>
-      )}
-      {isVideo ? (
-        <View style={styles.videoBadge}>
-          <MaterialIcons name="play-circle-filled" size={15} color="#ffffff" />
-        </View>
-      ) : null}
-      <View style={styles.tileBadges}>
-        <View
-          style={[
-            styles.backupBadge,
-            { backgroundColor: backedUp ? colors.valid : 'rgba(0,0,0,0.6)' },
-          ]}
-        >
-          <MaterialIcons
-            name={backedUp ? 'cloud-done' : 'cloud-upload'}
-            size={14}
-            color={backedUp ? colors.onValid : '#ffffff'}
-          />
-        </View>
+    <View style={tileWrapStyle}>
+      <MediaTile
+        id={asset.id}
+        kind={isVideo ? 'video' : 'photo'}
+        durationSecs={durationSecs}
+        hasThumb={Boolean(uri) && !isVideo}
+        backedUp={backedUp}
+        sizePx={size}
+        thumbUrl={uri}
+        colors={colors}
+        onPressId={onPressId}
+      />
+    </View>
+  );
+});
+
+const DeviceFolderGridItem = React.memo<{
+  folder: DeviceAlbum;
+  cardWidth: number;
+  isRightCol: boolean;
+  backupEnabled: boolean;
+  colors: LuminaColors;
+  onPress: (folder: DeviceAlbum) => void;
+}>(function DeviceFolderGridItem({
+  folder,
+  cardWidth,
+  isRightCol,
+  backupEnabled,
+  colors,
+  onPress,
+}) {
+  const handlePress = useCallback(() => onPress(folder), [onPress, folder]);
+
+  const badge = useMemo(
+    () => (
+      <View
+        style={[
+          styles.folderBackupPill,
+          { backgroundColor: backupEnabled ? colors.valid : 'rgba(0,0,0,0.55)' },
+        ]}
+      >
+        <MaterialIcons
+          name={backupEnabled ? 'cloud-done' : 'cloud-off'}
+          size={14}
+          color={backupEnabled ? colors.onValid : '#ffffff'}
+        />
       </View>
-    </Pressable>
+    ),
+    [backupEnabled, colors.valid, colors.onValid],
+  );
+
+  return (
+    <FolderGridCard
+      title={folder.title}
+      subtitle={`${folder.assetCount} item${folder.assetCount === 1 ? '' : 's'}`}
+      cardWidth={cardWidth}
+      isRightCol={isRightCol}
+      coverUri={folder.coverUri}
+      fallbackIcon="folder"
+      topRightBadge={badge}
+      colors={colors}
+      onPress={handlePress}
+    />
+  );
+});
+
+const DeviceFolderListItem = React.memo<{
+  folder: DeviceAlbum;
+  backupEnabled: boolean;
+  backupLocked: boolean;
+  colors: LuminaColors;
+  onPress: (folder: DeviceAlbum) => void;
+  onToggleBackup: (folder: DeviceAlbum) => void;
+}>(function DeviceFolderListItem({
+  folder,
+  backupEnabled,
+  backupLocked,
+  colors,
+  onPress,
+  onToggleBackup,
+}) {
+  const handlePress = useCallback(() => onPress(folder), [onPress, folder]);
+  const handleToggle = useCallback(() => onToggleBackup(folder), [onToggleBackup, folder]);
+
+  return (
+    <FolderRow
+      title={folder.title}
+      count={folder.assetCount}
+      backupEnabled={backupEnabled}
+      backupLocked={backupLocked}
+      colors={colors}
+      onPress={handlePress}
+      onToggleBackup={handleToggle}
+    />
   );
 });
 
@@ -167,24 +248,23 @@ export const DeviceGalleryScreen: React.FC<DeviceGalleryScreenProps> = ({
   onOpenServerPhotos,
 }) => {
   const { colors } = useTheme();
-  const { gridColumns } = useLibrary();
+  const { user } = useAppAuth();
+  const { gridColumns, setGridColumns } = useLibrary();
   const { backupSettings, backupProgress, uploadStatus } = useTransferStatus();
   const { updateBackupSettings } = useAppActions();
   const insets = useSafeAreaInsets();
   const { width } = useWindowDimensions();
+  const pinchHandledSV = useSharedValue(false);
 
   const [permissionReady, setPermissionReady] = useState(false);
   const [permissionDenied, setPermissionDenied] = useState(false);
   const [permissionCanAskAgain, setPermissionCanAskAgain] = useState(true);
   const [albums, setAlbums] = useState<DeviceAlbum[]>([]);
   const [selectedAlbum, setSelectedAlbum] = useState<DeviceAlbum | null>(null);
+  const [folderViewMode, setFolderViewMode] = useState<FolderViewMode>('grid');
   const [items, setItems] = useState<Asset[]>([]);
   const [ledger, setLedger] = useState<Record<string, BackupLedgerEntry>>({});
-  const [folderPickerOpen, setFolderPickerOpen] = useState(false);
-  const [viewerAsset, setViewerAsset] = useState<Asset | null>(null);
-  const [viewerInfo, setViewerInfo] = useState<AssetInfo | null>(null);
-  const [viewerLoading, setViewerLoading] = useState(false);
-  const [viewerError, setViewerError] = useState<string | null>(null);
+  const [viewerIndex, setViewerIndex] = useState<number | null>(null);
   const [loading, setLoading] = useState(true);
   const [loadingMore, setLoadingMore] = useState(false);
   const [error, setError] = useState<string | null>(null);
@@ -193,9 +273,58 @@ export const DeviceGalleryScreen: React.FC<DeviceGalleryScreenProps> = ({
   const loadingMoreRef = useRef(false);
   const requestIdRef = useRef(0);
   const ledgerLoadIdRef = useRef(0);
-  const viewerLoadIdRef = useRef(0);
 
+  const showingFolderBrowser = !cameraRollOnly && selectedAlbum === null;
   const tileSize = Math.floor((width - GRID_GAP * (gridColumns - 1)) / gridColumns);
+  const folderCardWidth = useMemo(() => Math.floor((width - 32 - 12) / 2), [width]);
+
+  const cycleDensity = useCallback(() => {
+    const idx = DENSITIES.indexOf(gridColumns);
+    const next = DENSITIES[(idx + 1) % DENSITIES.length];
+    setGridColumns(next);
+  }, [gridColumns, setGridColumns]);
+
+  const stepDensity = useCallback(
+    (direction: 'in' | 'out') => {
+      const idx = DENSITIES.indexOf(gridColumns);
+      const nextIdx =
+        direction === 'in'
+          ? Math.min(DENSITIES.length - 1, idx + 1)
+          : Math.max(0, idx - 1);
+      if (nextIdx !== idx) {
+        Haptics.impactAsync(Haptics.ImpactFeedbackStyle.Light).catch(() => {});
+        setGridColumns(DENSITIES[nextIdx]);
+      }
+    },
+    [gridColumns, setGridColumns],
+  );
+
+  const pinchGesture = useMemo(
+    () =>
+      Gesture.Pinch()
+        .onStart(() => {
+          pinchHandledSV.set(false);
+        })
+        .onUpdate((e) => {
+          if (pinchHandledSV.get()) return;
+          if (e.scale < 0.78) {
+            pinchHandledSV.set(true);
+            runOnJS(stepDensity)('in');
+          } else if (e.scale > 1.28) {
+            pinchHandledSV.set(true);
+            runOnJS(stepDensity)('out');
+          }
+        }),
+    [pinchHandledSV, stepDensity],
+  );
+
+  const initials = (user?.display_name || user?.username || 'L')
+    .slice(0, 1)
+    .toUpperCase();
+
+  const toggleFolderViewMode = useCallback(() => {
+    setFolderViewMode((prev) => (prev === 'grid' ? 'list' : 'grid'));
+  }, []);
 
   useEffect(() => {
     if (!isActive) return;
@@ -219,6 +348,8 @@ export const DeviceGalleryScreen: React.FC<DeviceGalleryScreenProps> = ({
         setAlbums(albumDetails);
         if (cameraRollOnly) {
           setSelectedAlbum(albumDetails.find((album) => isCameraRollFolder(album.title)) ?? null);
+        } else {
+          setLoading(false);
         }
         setPermissionReady(true);
       } catch (err) {
@@ -235,6 +366,7 @@ export const DeviceGalleryScreen: React.FC<DeviceGalleryScreenProps> = ({
 
   const loadAssets = useCallback(
     async (reset: boolean, preserveItems = false) => {
+      if (showingFolderBrowser) return;
       const requestId = reset ? ++requestIdRef.current : requestIdRef.current;
       if (!permissionReady || (loadingMoreRef.current && !reset)) return;
       const offset = reset ? 0 : offsetRef.current;
@@ -277,11 +409,24 @@ export const DeviceGalleryScreen: React.FC<DeviceGalleryScreenProps> = ({
         }
       }
     },
-    [permissionReady, selectedAlbum],
+    [permissionReady, selectedAlbum, showingFolderBrowser],
   );
 
-  useEffect(() => {
+  const refreshFolders = useCallback(async () => {
     if (!permissionReady) return;
+    setLoading(true);
+    setError(null);
+    try {
+      setAlbums(await getDeviceAlbums());
+    } catch (err) {
+      setError(err instanceof Error ? err.message : 'Could not load device folders');
+    } finally {
+      setLoading(false);
+    }
+  }, [permissionReady]);
+
+  useEffect(() => {
+    if (!permissionReady || showingFolderBrowser) return;
     let active = true;
     Promise.resolve().then(() => {
       if (active) return loadAssets(true);
@@ -290,53 +435,41 @@ export const DeviceGalleryScreen: React.FC<DeviceGalleryScreenProps> = ({
       active = false;
       requestIdRef.current += 1;
     };
-  }, [permissionReady, selectedAlbum, loadAssets]);
+  }, [permissionReady, selectedAlbum, showingFolderBrowser, loadAssets]);
 
   useEffect(() => {
-    if (!isActive) return;
-    let active = true;
+    if (!isActive || !permissionDenied) return;
     const subscription = AppState.addEventListener('change', (state) => {
       if (state !== 'active') return;
-      void (async () => {
-        try {
-          const permission = await getPermissionsAsync();
-          if (!active) return;
+      getPermissionsAsync()
+        .then(async (permission) => {
           setPermissionCanAskAgain(permission.canAskAgain);
-          if (!permission.granted) {
-            setPermissionDenied(true);
-            setPermissionReady(false);
-            setLoading(false);
-            return;
-          }
+          if (!permission.granted) return;
           setPermissionDenied(false);
-          if (!permissionReady) {
-            setAlbums(await getDeviceAlbums());
-            if (active) setPermissionReady(true);
+          setError(null);
+          const albumDetails = await getDeviceAlbums();
+          setAlbums(albumDetails);
+          if (cameraRollOnly) {
+            setSelectedAlbum(albumDetails.find((album) => isCameraRollFolder(album.title)) ?? null);
           } else {
-            loadAssets(true, true);
+            setLoading(false);
           }
-        } catch (err) {
-          if (active) {
-            setError(err instanceof Error ? err.message : 'Could not refresh device permissions');
-          }
-        }
-      })();
+          setPermissionReady(true);
+        })
+        .catch(() => {});
     });
-    return () => {
-      active = false;
-      subscription.remove();
-    };
-  }, [isActive, permissionReady, loadAssets]);
+    return () => subscription.remove();
+  }, [cameraRollOnly, isActive, permissionDenied]);
 
   useEffect(() => {
+    const loadId = ++ledgerLoadIdRef.current;
     let active = true;
-    const requestId = ++ledgerLoadIdRef.current;
     getBackupLedger()
-      .then((savedLedger) => {
-        if (active && requestId === ledgerLoadIdRef.current) setLedger(savedLedger);
+      .then((next) => {
+        if (active && loadId === ledgerLoadIdRef.current) setLedger(next);
       })
-      .catch((err: unknown) => {
-        if (active && requestId === ledgerLoadIdRef.current) {
+      .catch((err) => {
+        if (active && loadId === ledgerLoadIdRef.current) {
           setError(err instanceof Error ? err.message : 'Could not load backup status');
         }
       });
@@ -345,35 +478,15 @@ export const DeviceGalleryScreen: React.FC<DeviceGalleryScreenProps> = ({
     };
   }, [backupSettings.lastBackupAt, backupProgress.running, uploadStatus.active]);
 
-  const loadViewerInfo = useCallback(async (asset: Asset) => {
-    const requestId = ++viewerLoadIdRef.current;
-    setViewerInfo(null);
-    setViewerError(null);
-    setViewerLoading(true);
-    try {
-      const info = await asset.getInfo();
-      if (requestId === viewerLoadIdRef.current) setViewerInfo(info);
-    } catch (err) {
-      if (requestId === viewerLoadIdRef.current) {
-        setViewerError(err instanceof Error ? err.message : 'Could not open this item');
-      }
-    } finally {
-      if (requestId === viewerLoadIdRef.current) setViewerLoading(false);
-    }
-  }, []);
-
-  useEffect(() => {
-    if (!viewerAsset) return;
-    void Promise.resolve().then(() => loadViewerInfo(viewerAsset));
-    return () => {
-      viewerLoadIdRef.current += 1;
-    };
-  }, [viewerAsset, loadViewerInfo]);
-
   const handleSelectAlbum = useCallback((album: DeviceAlbum | null) => {
     setSelectedAlbum(album);
-    setFolderPickerOpen(false);
   }, []);
+
+  const handleBackToFolders = useCallback(() => {
+    setSelectedAlbum(null);
+    setItems([]);
+  }, []);
+
   const retryPermission = useCallback(async () => {
     setLoading(true);
     setError(null);
@@ -385,14 +498,18 @@ export const DeviceGalleryScreen: React.FC<DeviceGalleryScreenProps> = ({
         return;
       }
       setPermissionDenied(false);
-      setAlbums(await getDeviceAlbums());
+      const albumDetails = await getDeviceAlbums();
+      setAlbums(albumDetails);
+      if (cameraRollOnly) {
+        setSelectedAlbum(albumDetails.find((album) => isCameraRollFolder(album.title)) ?? null);
+      }
       setPermissionReady(true);
     } catch (err) {
       setError(err instanceof Error ? err.message : 'Could not read the device gallery');
     } finally {
       setLoading(false);
     }
-  }, []);
+  }, [cameraRollOnly]);
 
   const openDeviceSettings = useCallback(async () => {
     try {
@@ -402,107 +519,245 @@ export const DeviceGalleryScreen: React.FC<DeviceGalleryScreenProps> = ({
     }
   }, []);
 
-  const handleOpenAsset = useCallback((asset: Asset) => {
-    setViewerInfo(null);
-    setViewerError(null);
-    setViewerLoading(true);
-    setViewerAsset(asset);
-  }, []);
+  const handleOpenAssetById = useCallback(
+    (assetId: string) => {
+      const idx = items.findIndex((item) => item.id === assetId);
+      setViewerIndex(idx >= 0 ? idx : 0);
+    },
+    [items],
+  );
   const closeViewer = useCallback(() => {
-    viewerLoadIdRef.current += 1;
-    setViewerAsset(null);
-    setViewerInfo(null);
-    setViewerError(null);
-    setViewerLoading(false);
+    setViewerIndex(null);
+  }, []);
+  const handleAssetDeleted = useCallback((assetId: string) => {
+    setItems((prev) => {
+      const next = prev.filter((item) => item.id !== assetId);
+      setViewerIndex((idx) => {
+        if (idx === null) return null;
+        if (next.length === 0) return null;
+        return Math.min(idx, next.length - 1);
+      });
+      return next;
+    });
   }, []);
   const loadMore = useCallback(() => {
     if (hasMore && !loading && !loadingMore) loadAssets(false);
   }, [hasMore, loading, loadingMore, loadAssets]);
 
-  const renderItem = useCallback(
+  const renderMediaItem = useCallback(
     ({ item }: { item: Asset }) => (
       <DeviceMediaTile
         asset={item}
         backedUp={Boolean(ledger[item.id])}
         size={tileSize}
         colors={colors}
-        onPress={handleOpenAsset}
+        onPressId={handleOpenAssetById}
       />
     ),
-    [ledger, tileSize, colors, handleOpenAsset],
+    [ledger, tileSize, colors, handleOpenAssetById],
   );
 
-  const title = selectedAlbum?.title ?? 'All photos';
-  const backupFolders = albums.map((item) => ({
-    id: item.album.id,
-    title: item.title,
-  }));
-  const defaultIncludedIds = getDefaultBackupFolderIds(backupFolders);
+  const backupFolders = useMemo(
+    () => albums.map((item) => ({ id: item.album.id, title: item.title })),
+    [albums],
+  );
+  const defaultIncludedIds = useMemo(
+    () => getDefaultBackupFolderIds(backupFolders),
+    [backupFolders],
+  );
 
   const toggleFolderBackup = useCallback(
     (folder: DeviceAlbum) => {
       if (isCameraRollFolder(folder.title)) return;
-      const includedIds = new Set(
-        backupSettings.includedAlbumIds ??
-          getDefaultBackupFolderIds(
-            albums.map((item) => ({ id: item.album.id, title: item.title })),
-          ),
-      );
+      const includedIds = new Set(backupSettings.includedAlbumIds ?? defaultIncludedIds);
       if (includedIds.has(folder.album.id)) {
         includedIds.delete(folder.album.id);
       } else {
         includedIds.add(folder.album.id);
       }
-      for (const album of albums) {
-        if (isCameraRollFolder(album.title)) includedIds.add(album.album.id);
-      }
-      void updateBackupSettings({ includedAlbumIds: [...includedIds] }).catch((err: unknown) => {
-        setError(err instanceof Error ? err.message : 'Could not update folder backup settings');
-      });
+      void updateBackupSettings({ includedAlbumIds: [...includedIds] });
     },
-    [albums, backupSettings.includedAlbumIds, updateBackupSettings],
+    [backupSettings.includedAlbumIds, defaultIncludedIds, updateBackupSettings],
   );
+
   const toggleGlobalBackup = useCallback(() => {
-    void updateBackupSettings({ enabled: !backupSettings.enabled }).catch((err: unknown) => {
-      setError(err instanceof Error ? err.message : 'Could not update backup settings');
-    });
+    void updateBackupSettings({ enabled: !backupSettings.enabled });
   }, [backupSettings.enabled, updateBackupSettings]);
+
+  const renderFolderGridItem = useCallback(
+    ({ item, index }: { item: DeviceAlbum; index: number }) => (
+      <DeviceFolderGridItem
+        folder={item}
+        cardWidth={folderCardWidth}
+        isRightCol={index % 2 === 1}
+        backupEnabled={isBackupFolderEnabled(
+          { id: item.album.id, title: item.title },
+          backupSettings.includedAlbumIds,
+          defaultIncludedIds,
+        )}
+        colors={colors}
+        onPress={handleSelectAlbum}
+      />
+    ),
+    [
+      folderCardWidth,
+      backupSettings.includedAlbumIds,
+      defaultIncludedIds,
+      colors,
+      handleSelectAlbum,
+    ],
+  );
+
+  const renderFolderListItem = useCallback(
+    ({ item }: { item: DeviceAlbum }) => (
+      <DeviceFolderListItem
+        folder={item}
+        backupEnabled={isBackupFolderEnabled(
+          { id: item.album.id, title: item.title },
+          backupSettings.includedAlbumIds,
+          defaultIncludedIds,
+        )}
+        backupLocked={isCameraRollFolder(item.title)}
+        colors={colors}
+        onPress={handleSelectAlbum}
+        onToggleBackup={toggleFolderBackup}
+      />
+    ),
+    [
+      backupSettings.includedAlbumIds,
+      defaultIncludedIds,
+      colors,
+      handleSelectAlbum,
+      toggleFolderBackup,
+    ],
+  );
+
+  const headerStyle = useMemo(
+    () => [
+      styles.header,
+      {
+        paddingTop: insets.top + 8,
+        borderBottomColor: colors.outlineVariant,
+        backgroundColor: colors.background,
+      },
+    ],
+    [insets.top, colors.outlineVariant, colors.background],
+  );
+
+  const headerTitle = cameraRollOnly
+    ? 'Photos'
+    : selectedAlbum
+      ? selectedAlbum.title
+      : 'On device';
+
+  const selectedFolderBackupEnabled = selectedAlbum
+    ? isBackupFolderEnabled(
+        { id: selectedAlbum.album.id, title: selectedAlbum.title },
+        backupSettings.includedAlbumIds,
+        defaultIncludedIds,
+      )
+    : false;
+  const selectedFolderBackupLocked = selectedAlbum
+    ? isCameraRollFolder(selectedAlbum.title)
+    : false;
 
   return (
     <View style={[styles.root, { backgroundColor: colors.background }]}>
-      <View
-        style={[
-          styles.header,
-          {
-            paddingTop: insets.top + 8,
-            borderBottomColor: colors.outlineVariant,
-            backgroundColor: colors.background,
-          },
-        ]}
-      >
-        <Text style={[styles.screenTitle, { color: colors.onSurface }]}>
-          {cameraRollOnly ? 'Photos' : 'On device'}
-        </Text>
+      <View style={headerStyle}>
+        <View style={styles.headerLeft}>
+          {!cameraRollOnly && selectedAlbum ? (
+            <Pressable
+              accessibilityRole="button"
+              accessibilityLabel="Back to device folders"
+              onPress={handleBackToFolders}
+              style={styles.backBtn}
+              hitSlop={8}
+            >
+              <MaterialIcons name="arrow-back" size={24} color={colors.onSurface} />
+            </Pressable>
+          ) : cameraRollOnly ? (
+            <LuminaLogo size={26} />
+          ) : null}
+          <Text style={[styles.screenTitle, { color: colors.onSurface }]} numberOfLines={1}>
+            {cameraRollOnly ? 'Lumina' : headerTitle}
+          </Text>
+        </View>
+
         <View style={styles.headerActions}>
-          <Pressable
-            accessibilityRole="switch"
-            accessibilityState={{ checked: backupSettings.enabled }}
-            accessibilityLabel="Automatic photo backup"
-            onPress={toggleGlobalBackup}
-            style={[
-              styles.backupState,
-              { backgroundColor: colors.surfaceContainer },
-            ]}
-          >
-            <MaterialIcons
-              name={backupSettings.enabled ? 'cloud-done' : 'cloud-off'}
-              size={16}
-              color={backupSettings.enabled ? colors.valid : colors.onSurfaceVariant}
-            />
-            <Text style={[styles.backupStateText, { color: colors.onSurfaceVariant }]}>
-              Backup {backupSettings.enabled ? 'on' : 'off'}
-            </Text>
-          </Pressable>
+          {showingFolderBrowser ? (
+            <Pressable
+              accessibilityRole="button"
+              accessibilityLabel={
+                folderViewMode === 'grid' ? 'Switch to list view' : 'Switch to grid view'
+              }
+              onPress={toggleFolderViewMode}
+              style={[styles.settingsButton, { backgroundColor: colors.surfaceContainer }]}
+              hitSlop={6}
+            >
+              <MaterialIcons
+                name={folderViewMode === 'grid' ? 'view-list' : 'grid-view'}
+                size={20}
+                color={colors.onSurfaceVariant}
+              />
+            </Pressable>
+          ) : (
+            <Pressable
+              accessibilityRole="button"
+              accessibilityLabel={`Grid density ${gridColumns} columns`}
+              onPress={cycleDensity}
+              style={[styles.pillBtn, { backgroundColor: colors.surfaceContainer }]}
+              hitSlop={6}
+            >
+              <MaterialIcons name="grid-view" size={16} color={colors.onSurfaceVariant} />
+              <Text style={[styles.pillText, { color: colors.onSurfaceVariant }]}>
+                {gridColumns}×
+              </Text>
+            </Pressable>
+          )}
+
+          {!cameraRollOnly && selectedAlbum ? (
+            <Pressable
+              accessibilityRole="switch"
+              accessibilityState={{ checked: selectedFolderBackupEnabled }}
+              accessibilityLabel={`Back up ${selectedAlbum.title}`}
+              disabled={selectedFolderBackupLocked}
+              onPress={() => toggleFolderBackup(selectedAlbum)}
+              style={[
+                styles.backupState,
+                { backgroundColor: colors.surfaceContainer },
+              ]}
+            >
+              <MaterialIcons
+                name={selectedFolderBackupEnabled ? 'cloud-done' : 'cloud-off'}
+                size={16}
+                color={selectedFolderBackupEnabled ? colors.valid : colors.onSurfaceVariant}
+              />
+              <Text style={[styles.backupStateText, { color: colors.onSurfaceVariant }]}>
+                {selectedFolderBackupEnabled ? 'Backed up' : 'Backup off'}
+              </Text>
+            </Pressable>
+          ) : (
+            <Pressable
+              accessibilityRole="switch"
+              accessibilityState={{ checked: backupSettings.enabled }}
+              accessibilityLabel="Automatic photo backup"
+              onPress={toggleGlobalBackup}
+              style={[
+                styles.backupState,
+                { backgroundColor: colors.surfaceContainer },
+              ]}
+            >
+              <MaterialIcons
+                name={backupSettings.enabled ? 'cloud-done' : 'cloud-off'}
+                size={16}
+                color={backupSettings.enabled ? colors.valid : colors.onSurfaceVariant}
+              />
+              <Text style={[styles.backupStateText, { color: colors.onSurfaceVariant }]}>
+                Backup {backupSettings.enabled ? 'on' : 'off'}
+              </Text>
+            </Pressable>
+          )}
+
           {cameraRollOnly && onOpenServerPhotos ? (
             <Pressable
               accessibilityRole="button"
@@ -514,30 +769,59 @@ export const DeviceGalleryScreen: React.FC<DeviceGalleryScreenProps> = ({
               <MaterialIcons name="cloud-queue" size={20} color={colors.onSurfaceVariant} />
             </Pressable>
           ) : null}
-          <Pressable
-            accessibilityLabel="Open settings"
-            onPress={onOpenSettings}
-            style={[styles.settingsButton, { backgroundColor: colors.surfaceContainer }]}
-            hitSlop={6}
-          >
-            <MaterialIcons name="settings" size={20} color={colors.onSurfaceVariant} />
-          </Pressable>
+          {cameraRollOnly ? (
+            <Pressable
+              accessibilityRole="button"
+              accessibilityLabel="Open settings"
+              onPress={onOpenSettings}
+              style={[styles.avatar, { backgroundColor: colors.primary }]}
+              hitSlop={6}
+            >
+              <Text style={[styles.avatarText, { color: colors.onPrimary }]}>{initials}</Text>
+              {backupSettings.enabled ? (
+                <View
+                  style={[
+                    styles.backupDot,
+                    {
+                      backgroundColor: backupProgress.running ? colors.star : colors.valid,
+                      borderColor: colors.background,
+                    },
+                  ]}
+                />
+              ) : null}
+            </Pressable>
+          ) : (
+            <Pressable
+              accessibilityRole="button"
+              accessibilityLabel="Open settings"
+              onPress={onOpenSettings}
+              style={[styles.settingsButton, { backgroundColor: colors.surfaceContainer }]}
+              hitSlop={6}
+            >
+              <MaterialIcons name="settings" size={20} color={colors.onSurfaceVariant} />
+            </Pressable>
+          )}
         </View>
       </View>
 
-      {!cameraRollOnly ? (
-        <Pressable
-          accessibilityRole="button"
-          accessibilityLabel={`Choose folder. Current folder: ${title}`}
-          onPress={() => setFolderPickerOpen(true)}
-          style={[styles.folderButton, { borderBottomColor: colors.outlineVariant }]}
-        >
-          <MaterialIcons name="folder-open" size={19} color={colors.primary} />
-          <Text style={[styles.folderTitle, { color: colors.onSurface }]} numberOfLines={1}>
-            {title}
+      {uploadStatus.active ? (
+        <View style={[styles.statusBanner, { backgroundColor: colors.primaryContainer }]}>
+          <ActivityIndicator size="small" color={colors.onPrimaryContainer} />
+          <Text style={[styles.statusText, { color: colors.onPrimaryContainer }]} numberOfLines={1}>
+            Uploading {uploadStatus.completed + 1}/{uploadStatus.total}: {uploadStatus.currentName}{' '}
+            ({Math.round(uploadStatus.currentFraction * 100)}%)
           </Text>
-          <MaterialIcons name="expand-more" size={22} color={colors.onSurfaceVariant} />
-        </Pressable>
+        </View>
+      ) : backupProgress.running ? (
+        <View style={[styles.statusBanner, { backgroundColor: colors.secondaryContainer }]}>
+          <ActivityIndicator size="small" color={colors.onSecondaryContainer} />
+          <Text
+            style={[styles.statusText, { color: colors.onSecondaryContainer }]}
+            numberOfLines={1}
+          >
+            {backupProgress.message}
+          </Text>
+        </View>
       ) : null}
 
       {error ? (
@@ -545,7 +829,13 @@ export const DeviceGalleryScreen: React.FC<DeviceGalleryScreenProps> = ({
           <MaterialIcons name="error-outline" size={18} color={colors.onErrorContainer} />
           <Text style={[styles.errorText, { color: colors.onErrorContainer }]}>{error}</Text>
           <Pressable
-            onPress={() => (permissionReady ? loadAssets(true) : retryPermission())}
+            onPress={() =>
+              permissionReady
+                ? showingFolderBrowser
+                  ? refreshFolders()
+                  : loadAssets(true)
+                : retryPermission()
+            }
             hitSlop={8}
           >
             <MaterialIcons name="refresh" size={20} color={colors.onErrorContainer} />
@@ -572,6 +862,55 @@ export const DeviceGalleryScreen: React.FC<DeviceGalleryScreenProps> = ({
             </Text>
           </Pressable>
         </View>
+      ) : showingFolderBrowser ? (
+        loading && albums.length === 0 ? (
+          <View style={styles.emptyState}>
+            <ActivityIndicator size="large" color={colors.primary} />
+            <Text style={[styles.emptySubtitle, { color: colors.onSurfaceVariant }]}>
+              Loading device folders…
+            </Text>
+          </View>
+        ) : albums.length === 0 ? (
+          <View style={styles.emptyState}>
+            <MaterialIcons name="folder-open" size={48} color={colors.outline} />
+            <Text style={[styles.emptyTitle, { color: colors.onSurface }]}>No folders found</Text>
+            <Text style={[styles.emptySubtitle, { color: colors.onSurfaceVariant }]}>
+              Folders with photos or videos on this device will appear here.
+            </Text>
+          </View>
+        ) : folderViewMode === 'grid' ? (
+          <FlashList
+            key="folders-grid"
+            data={albums}
+            numColumns={2}
+            keyExtractor={(item) => item.album.id}
+            renderItem={renderFolderGridItem}
+            extraData={{
+              folderCardWidth,
+              includedAlbumIds: backupSettings.includedAlbumIds,
+              colors,
+            }}
+            onRefresh={refreshFolders}
+            refreshing={loading}
+            contentContainerStyle={styles.folderGridContent}
+            showsVerticalScrollIndicator={false}
+          />
+        ) : (
+          <FlashList
+            key="folders-list"
+            data={albums}
+            keyExtractor={(item) => item.album.id}
+            renderItem={renderFolderListItem}
+            extraData={{
+              includedAlbumIds: backupSettings.includedAlbumIds,
+              colors,
+            }}
+            onRefresh={refreshFolders}
+            refreshing={loading}
+            contentContainerStyle={styles.folderListContent}
+            showsVerticalScrollIndicator={false}
+          />
+        )
       ) : loading && items.length === 0 ? (
         <View style={styles.emptyState}>
           <ActivityIndicator size="large" color={colors.primary} />
@@ -588,216 +927,98 @@ export const DeviceGalleryScreen: React.FC<DeviceGalleryScreenProps> = ({
           </Text>
         </View>
       ) : (
-        <FlashList
-          key={gridColumns}
-          data={items}
-          numColumns={gridColumns}
-          keyExtractor={(item) => item.id}
-          renderItem={renderItem}
-          onEndReached={loadMore}
-          onEndReachedThreshold={0.5}
-          onRefresh={() => loadAssets(true, true)}
-          refreshing={loading}
-          ListFooterComponent={
-            loadingMore ? <ActivityIndicator style={styles.footerLoader} color={colors.primary} /> : null
-          }
-          contentContainerStyle={styles.gridContent}
-          showsVerticalScrollIndicator={false}
-        />
+        <GestureDetector gesture={pinchGesture}>
+          <View style={styles.root}>
+            <FlashList
+              key={`media-${gridColumns}`}
+              data={items}
+              numColumns={gridColumns}
+              keyExtractor={(item) => item.id}
+              renderItem={renderMediaItem}
+              extraData={{ ledger, tileSize, colors }}
+              onEndReached={loadMore}
+              onEndReachedThreshold={0.5}
+              onRefresh={() => loadAssets(true, true)}
+              refreshing={loading}
+              ListFooterComponent={
+                loadingMore ? (
+                  <ActivityIndicator style={styles.footerLoader} color={colors.primary} />
+                ) : null
+              }
+              contentContainerStyle={styles.gridContent}
+              showsVerticalScrollIndicator={false}
+            />
+          </View>
+        </GestureDetector>
       )}
 
-      <Modal
-        visible={folderPickerOpen}
-        transparent
-        animationType="slide"
-        onRequestClose={() => setFolderPickerOpen(false)}
-      >
-        <Pressable
-          style={[styles.modalBackdrop, { backgroundColor: colors.scrim }]}
-          onPress={() => setFolderPickerOpen(false)}
-        >
-          <View style={[styles.folderSheet, { backgroundColor: colors.surface }]}>
-            <View style={styles.sheetHeader}>
-              <Text style={[styles.sheetTitle, { color: colors.onSurface }]}>Choose a folder</Text>
-              <Pressable onPress={() => setFolderPickerOpen(false)} hitSlop={8}>
-                <MaterialIcons name="close" size={22} color={colors.onSurfaceVariant} />
-              </Pressable>
-            </View>
-            <Text style={[styles.folderBackupHint, { color: colors.onSurfaceVariant }]}>
-              Camera Roll is selected by default and always included when backup is on. Use the
-              switches to include other folders.
-            </Text>
-            <ScrollView style={styles.folderList} keyboardShouldPersistTaps="handled">
-              <FolderRow
-                title="All photos"
-                count={null}
-                selected={!selectedAlbum}
-                colors={colors}
-                onPress={() => handleSelectAlbum(null)}
-              />
-              {albums.map((item) => (
-                <FolderRow
-                  key={item.album.id}
-                  title={item.title}
-                  count={item.assetCount}
-                  selected={selectedAlbum?.album.id === item.album.id}
-                  backupEnabled={isBackupFolderEnabled(
-                    { id: item.album.id, title: item.title },
-                    backupSettings.includedAlbumIds,
-                    defaultIncludedIds,
-                  )}
-                  backupLocked={isCameraRollFolder(item.title)}
-                  colors={colors}
-                  onPress={() => handleSelectAlbum(item)}
-                  onToggleBackup={() => toggleFolderBackup(item)}
-                />
-              ))}
-            </ScrollView>
-          </View>
-        </Pressable>
-      </Modal>
-
-      <Modal
-        visible={viewerAsset !== null}
-        animationType="fade"
-        presentationStyle="fullScreen"
-        onRequestClose={closeViewer}
-      >
-        <View style={[styles.viewer, { backgroundColor: '#000000', paddingTop: insets.top + 8 }]}>
-          <View style={styles.viewerHeader}>
-            <Pressable onPress={closeViewer} hitSlop={10}>
-              <MaterialIcons name="close" size={26} color="#ffffff" />
-            </Pressable>
-            <Text style={styles.viewerTitle} numberOfLines={1}>
-              {viewerInfo?.filename ?? ''}
-            </Text>
-            <View style={styles.viewerStatus}>
-              <MaterialIcons
-                name={viewerAsset && ledger[viewerAsset.id] ? 'cloud-done' : 'cloud-upload'}
-                size={18}
-                color={viewerAsset && ledger[viewerAsset.id] ? '#81c995' : '#ffffff'}
-              />
-              <Text style={styles.viewerStatusText}>
-                {viewerAsset && ledger[viewerAsset.id] ? 'Backed up' : 'Not backed up'}
-              </Text>
-            </View>
-          </View>
-          {viewerAsset && viewerInfo?.mediaType === MediaType.VIDEO ? (
-            <LocalVideoPlayer uri={viewerInfo.uri} />
-          ) : viewerAsset && viewerInfo ? (
-            <Image
-              source={{ uri: viewerInfo.uri }}
-              style={styles.viewerImage}
-              contentFit="contain"
-              cachePolicy="memory-disk"
-            />
-          ) : viewerLoading ? (
-            <View style={styles.viewerFallback}>
-              <ActivityIndicator size="large" color="#ffffff" />
-              <Text style={styles.viewerStatusText}>Loading media…</Text>
-            </View>
-          ) : viewerError ? (
-            <View style={styles.viewerFallback}>
-              <MaterialIcons name="error-outline" size={48} color="#ffffff" />
-              <Text style={styles.viewerStatusText}>{viewerError}</Text>
-              <Pressable
-                accessibilityRole="button"
-                accessibilityLabel="Retry opening media"
-                onPress={() => {
-                  if (viewerAsset) void loadViewerInfo(viewerAsset);
-                }}
-                style={styles.viewerRetry}
-              >
-                <Text style={styles.viewerRetryText}>Try again</Text>
-              </Pressable>
-            </View>
-          ) : (
-            <View style={styles.viewerFallback}>
-              <MaterialIcons name="play-circle-outline" size={64} color="#ffffff" />
-              <Text style={styles.viewerStatusText}>Preview unavailable</Text>
-            </View>
-          )}
-        </View>
-      </Modal>
+      <MediaViewerModal
+        visible={viewerIndex !== null}
+        deviceAssets={items}
+        initialIndex={viewerIndex ?? 0}
+        ledger={ledger}
+        onIndexChange={setViewerIndex}
+        onAssetDeleted={handleAssetDeleted}
+        onClose={closeViewer}
+      />
     </View>
-  );
-};
-
-const LocalVideoPlayer: React.FC<{ uri: string }> = ({ uri }) => {
-  const player = useVideoPlayer({ uri }, (instance) => {
-    instance.loop = false;
-  });
-
-  return (
-    <VideoView
-      player={player}
-      style={styles.viewerVideo}
-      contentFit="contain"
-      nativeControls
-    />
   );
 };
 
 const FolderRow: React.FC<{
   title: string;
   count: number | null;
-  selected: boolean;
   backupEnabled?: boolean;
   backupLocked?: boolean;
   colors: LuminaColors;
   onPress: () => void;
   onToggleBackup?: () => void;
-}> = ({
+}> = React.memo(function FolderRow({
   title,
   count,
-  selected,
   backupEnabled,
   backupLocked,
   colors,
   onPress,
   onToggleBackup,
-}) => (
-  <View style={[styles.folderRow, { borderBottomColor: colors.outlineVariant }]}>
-    <Pressable
-      accessibilityRole="button"
-      accessibilityLabel={count === null ? title : `${title}, ${count} items`}
-      accessibilityState={{ selected }}
-      onPress={onPress}
-      style={styles.folderSelect}
-    >
-      <MaterialIcons
-        name={selected ? 'folder-open' : 'folder'}
-        size={22}
-        color={selected ? colors.primary : colors.onSurfaceVariant}
-      />
-      <View style={styles.folderRowText}>
-        <Text style={[styles.folderRowTitle, { color: colors.onSurface }]} numberOfLines={1}>
-          {title}
-        </Text>
-        {count !== null ? (
-          <Text style={[styles.folderRowCount, { color: colors.onSurfaceVariant }]}>
-            {count} items
+}) {
+  return (
+    <View style={[styles.folderRow, { borderBottomColor: colors.outlineVariant }]}>
+      <Pressable
+        accessibilityRole="button"
+        accessibilityLabel={count === null ? title : `${title}, ${count} items`}
+        onPress={onPress}
+        style={styles.folderSelect}
+      >
+        <MaterialIcons name="folder" size={24} color={colors.primary} />
+        <View style={styles.folderRowText}>
+          <Text style={[styles.folderRowTitle, { color: colors.onSurface }]} numberOfLines={1}>
+            {title}
           </Text>
-        ) : null}
-      </View>
-      {selected ? <MaterialIcons name="check" size={20} color={colors.primary} /> : null}
-    </Pressable>
-    {backupEnabled !== undefined && onToggleBackup ? (
-      <Switch
-        accessibilityLabel={`Back up ${title}`}
-        accessibilityHint={
-          backupLocked
-            ? 'Camera Roll is always included when automatic backup is on.'
-            : `Include ${title} in automatic backup.`
-        }
-        value={backupEnabled}
-        disabled={backupLocked}
-        onValueChange={onToggleBackup}
-        trackColor={{ true: colors.primary, false: colors.outlineVariant }}
-      />
-    ) : null}
-  </View>
-);
+          {count !== null ? (
+            <Text style={[styles.folderRowCount, { color: colors.onSurfaceVariant }]}>
+              {count} item{count === 1 ? '' : 's'}
+            </Text>
+          ) : null}
+        </View>
+      </Pressable>
+      {backupEnabled !== undefined && onToggleBackup ? (
+        <Switch
+          accessibilityLabel={`Back up ${title}`}
+          accessibilityHint={
+            backupLocked
+              ? 'Camera Roll is always included when automatic backup is on.'
+              : `Include ${title} in automatic backup.`
+          }
+          value={backupEnabled}
+          disabled={backupLocked}
+          onValueChange={onToggleBackup}
+          trackColor={{ true: colors.primary, false: colors.outlineVariant }}
+        />
+      ) : null}
+    </View>
+  );
+});
 
 const styles = StyleSheet.create({
   root: {
@@ -810,8 +1031,23 @@ const styles = StyleSheet.create({
     paddingHorizontal: 16,
     paddingBottom: 10,
     borderBottomWidth: StyleSheet.hairlineWidth,
+    gap: 8,
+  },
+  headerLeft: {
+    flex: 1,
+    flexDirection: 'row',
+    alignItems: 'center',
+    gap: 6,
+  },
+  backBtn: {
+    width: 34,
+    height: 34,
+    borderRadius: 17,
+    alignItems: 'center',
+    justifyContent: 'center',
   },
   screenTitle: {
+    flex: 1,
     fontSize: 21,
     fontWeight: '600',
   },
@@ -819,6 +1055,18 @@ const styles = StyleSheet.create({
     flexDirection: 'row',
     alignItems: 'center',
     gap: 8,
+  },
+  pillBtn: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    gap: 4,
+    paddingHorizontal: 10,
+    paddingVertical: 7,
+    borderRadius: 16,
+  },
+  pillText: {
+    fontSize: 12,
+    fontWeight: '600',
   },
   backupState: {
     flexDirection: 'row',
@@ -839,18 +1087,38 @@ const styles = StyleSheet.create({
     alignItems: 'center',
     justifyContent: 'center',
   },
-  folderButton: {
+  avatar: {
+    width: 34,
+    height: 34,
+    borderRadius: 17,
+    alignItems: 'center',
+    justifyContent: 'center',
+    position: 'relative',
+  },
+  avatarText: {
+    fontSize: 15,
+    fontWeight: '700',
+  },
+  backupDot: {
+    position: 'absolute',
+    right: -1,
+    bottom: -1,
+    width: 11,
+    height: 11,
+    borderRadius: 6,
+    borderWidth: 2,
+  },
+  statusBanner: {
     flexDirection: 'row',
     alignItems: 'center',
-    gap: 10,
-    paddingHorizontal: 16,
-    paddingVertical: 12,
-    borderBottomWidth: StyleSheet.hairlineWidth,
+    gap: 8,
+    paddingHorizontal: 14,
+    paddingVertical: 8,
   },
-  folderTitle: {
+  statusText: {
     flex: 1,
-    fontSize: 15,
-    fontWeight: '600',
+    fontSize: 12,
+    fontWeight: '500',
   },
   errorBanner: {
     flexDirection: 'row',
@@ -866,40 +1134,19 @@ const styles = StyleSheet.create({
   gridContent: {
     paddingBottom: 8,
   },
-  tile: {
-    marginRight: GRID_GAP,
-    marginBottom: GRID_GAP,
-    overflow: 'hidden',
+  folderGridContent: {
+    paddingHorizontal: 16,
+    paddingTop: 14,
+    paddingBottom: 28,
   },
-  tileImage: {
-    width: '100%',
-    height: '100%',
+  folderListContent: {
+    paddingHorizontal: 16,
+    paddingBottom: 28,
   },
-  tileFallback: {
-    flex: 1,
-    alignItems: 'center',
-    justifyContent: 'center',
-  },
-  tileBadges: {
-    position: 'absolute',
-    right: 5,
-    bottom: 5,
-  },
-  backupBadge: {
-    width: 23,
-    height: 23,
-    borderRadius: 12,
-    alignItems: 'center',
-    justifyContent: 'center',
-  },
-  videoBadge: {
-    position: 'absolute',
-    top: 5,
-    left: 5,
-    width: 23,
-    height: 23,
-    borderRadius: 12,
-    backgroundColor: 'rgba(0,0,0,0.6)',
+  folderBackupPill: {
+    width: 26,
+    height: 26,
+    borderRadius: 13,
     alignItems: 'center',
     justifyContent: 'center',
   },
@@ -932,43 +1179,12 @@ const styles = StyleSheet.create({
   footerLoader: {
     paddingVertical: 18,
   },
-  modalBackdrop: {
-    flex: 1,
-    justifyContent: 'flex-end',
-  },
-  folderSheet: {
-    maxHeight: '75%',
-    borderTopLeftRadius: 24,
-    borderTopRightRadius: 24,
-    paddingTop: 16,
-    paddingBottom: 20,
-  },
-  sheetHeader: {
-    flexDirection: 'row',
-    alignItems: 'center',
-    justifyContent: 'space-between',
-    paddingHorizontal: 18,
-    paddingBottom: 10,
-  },
-  sheetTitle: {
-    fontSize: 18,
-    fontWeight: '600',
-  },
-  folderList: {
-    paddingHorizontal: 18,
-  },
-  folderBackupHint: {
-    fontSize: 12,
-    lineHeight: 17,
-    paddingHorizontal: 18,
-    paddingBottom: 8,
-  },
   folderRow: {
     flexDirection: 'row',
     alignItems: 'center',
     justifyContent: 'space-between',
     gap: 14,
-    minHeight: 58,
+    minHeight: 62,
     borderBottomWidth: StyleSheet.hairlineWidth,
   },
   folderSelect: {
@@ -987,54 +1203,5 @@ const styles = StyleSheet.create({
   folderRowCount: {
     fontSize: 12,
     marginTop: 2,
-  },
-  viewer: {
-    flex: 1,
-  },
-  viewerHeader: {
-    minHeight: 48,
-    flexDirection: 'row',
-    alignItems: 'center',
-    gap: 12,
-    paddingHorizontal: 16,
-  },
-  viewerTitle: {
-    flex: 1,
-    color: '#ffffff',
-    fontSize: 14,
-    fontWeight: '500',
-  },
-  viewerStatus: {
-    flexDirection: 'row',
-    alignItems: 'center',
-    gap: 5,
-  },
-  viewerStatusText: {
-    color: '#ffffff',
-    fontSize: 12,
-  },
-  viewerImage: {
-    flex: 1,
-    width: '100%',
-  },
-  viewerVideo: {
-    flex: 1,
-  },
-  viewerFallback: {
-    flex: 1,
-    alignItems: 'center',
-    justifyContent: 'center',
-    gap: 12,
-  },
-  viewerRetry: {
-    paddingHorizontal: 18,
-    paddingVertical: 10,
-    borderRadius: 20,
-    backgroundColor: '#ffffff',
-  },
-  viewerRetryText: {
-    color: '#000000',
-    fontSize: 14,
-    fontWeight: '600',
   },
 });

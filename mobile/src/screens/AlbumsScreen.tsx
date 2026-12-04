@@ -1,6 +1,5 @@
 import { MaterialIcons } from '@expo/vector-icons';
 import { FlashList } from '@shopify/flash-list';
-import { Image } from 'expo-image';
 import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import {
   ActivityIndicator,
@@ -16,6 +15,7 @@ import {
   View,
 } from 'react-native';
 import { useSafeAreaInsets } from 'react-native-safe-area-context';
+import { FolderGridCard } from '../components/FolderGridCard';
 import { MediaTimelineGrid } from '../components/MediaTimelineGrid';
 import {
   useAppActions,
@@ -59,54 +59,20 @@ const AlbumCard = React.memo<AlbumCardProps>(function AlbumCard({
   const handlePress = useCallback(() => onPress(album), [onPress, album]);
   const handleLongPress = useCallback(() => onLongPress(album), [onLongPress, album]);
 
-  const coverSource = useMemo(
-    () =>
-      coverUrl && album.cover_media_id
-        ? {
-            uri: coverUrl,
-            headers: authHeaders,
-            cacheKey: `${album.cover_media_id}-md`,
-          }
-        : null,
-    [coverUrl, album.cover_media_id, authHeaders],
-  );
-
   return (
-    <View style={[styles.albumSlot, isRightCol ? styles.albumSlotRight : styles.albumSlotLeft]}>
-      <Pressable
-        onPress={handlePress}
-        onLongPress={handleLongPress}
-        style={{ width: cardWidth }}
-      >
-        <View
-          style={[
-            styles.albumCover,
-            {
-              width: cardWidth,
-              height: cardWidth,
-              backgroundColor: colors.surfaceContainer,
-            },
-          ]}
-        >
-          {coverSource ? (
-            <Image
-              source={coverSource}
-              style={styles.coverImage}
-              contentFit="cover"
-              cachePolicy="memory-disk"
-            />
-          ) : (
-            <MaterialIcons name="photo-album" size={40} color={colors.outline} />
-          )}
-        </View>
-        <Text style={[styles.albumName, { color: colors.onSurface }]} numberOfLines={1}>
-          {album.name}
-        </Text>
-        <Text style={[styles.albumMeta, { color: colors.onSurfaceVariant }]}>
-          {album.item_count} item{album.item_count === 1 ? '' : 's'}
-        </Text>
-      </Pressable>
-    </View>
+    <FolderGridCard
+      title={album.name}
+      subtitle={`${album.item_count} item${album.item_count === 1 ? '' : 's'}`}
+      cardWidth={cardWidth}
+      isRightCol={isRightCol}
+      coverUri={coverUrl}
+      coverHeaders={authHeaders}
+      coverCacheKey={album.cover_media_id ? `${album.cover_media_id}-md` : undefined}
+      fallbackIcon="photo-album"
+      colors={colors}
+      onPress={handlePress}
+      onLongPress={handleLongPress}
+    />
   );
 });
 
