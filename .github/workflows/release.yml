@@ -119,9 +119,125 @@ jobs:
             ${{ env.BIN_NAME }}-${{ matrix.target }}.tar.gz
             ${{ env.BIN_NAME }}-${{ matrix.target }}.zip
 
+  mobile-apk:
+    name: Mobile Android APK
+    if: startsWith(github.ref, 'refs/tags/v') || (github.event_name == 'workflow_dispatch' && inputs.tag != '')
+    runs-on: ubuntu-latest
+    defaults:
+      run:
+        working-directory: mobile
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v6
+        with:
+          fetch-depth: 0
+
+      - name: Check mobile changes since previous release
+        id: diff
+        working-directory: ${{ github.workspace }}
+        env:
+          GH_TOKEN: ${{ github.token }}
+          CURRENT_TAG: ${{ inputs.tag != '' && inputs.tag || github.ref_name }}
+        run: |
+          set -euo pipefail
+
+          PREV_TAG=""
+          while IFS= read -r tag; do
+            [ -z "$tag" ] && continue
+            [ "$tag" = "$CURRENT_TAG" ] && continue
+            if gh release view "$tag" --json assets --jq '.assets[].name' | grep -qx 'lumina-photos-production.apk'; then
+              PREV_TAG="$tag"
+              break
+            fi
+          done < <(gh release list --exclude-drafts --limit 20 --json tagName --jq '.[].tagName')
+
+          if [ -z "$PREV_TAG" ]; then
+            echo "No previous release with lumina-photos-production.apk found; building fresh APK."
+            echo "should_build=true" >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
+
+          if ! git rev-parse --verify "${PREV_TAG}^{commit}" >/dev/null 2>&1 || \
+             ! git rev-parse --verify "${CURRENT_TAG}^{commit}" >/dev/null 2>&1; then
+            echo "Could not resolve git refs ($PREV_TAG / $CURRENT_TAG); building fresh APK."
+            echo "should_build=true" >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
+
+          if [ -n "$(git diff --name-only "$PREV_TAG" "$CURRENT_TAG" -- mobile/)" ]; then
+            echo "Changes detected in mobile/ between $PREV_TAG and $CURRENT_TAG; building fresh APK."
+            echo "should_build=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "No changes in mobile/ between $PREV_TAG and $CURRENT_TAG; reusing APK from $PREV_TAG."
+            echo "should_build=false" >> "$GITHUB_OUTPUT"
+            echo "prev_tag=$PREV_TAG" >> "$GITHUB_OUTPUT"
+          fi
+
+      - name: Setup Node.js
+        if: steps.diff.outputs.should_build == 'true'
+        uses: actions/setup-node@v7
+        with:
+          node-version: "22"
+          cache: npm
+          cache-dependency-path: mobile/package-lock.json
+
+      - name: Setup Java
+        if: steps.diff.outputs.should_build == 'true'
+        uses: actions/setup-java@v5
+        with:
+          distribution: temurin
+          java-version: "17"
+
+      - name: Setup Expo and EAS
+        if: steps.diff.outputs.should_build == 'true'
+        uses: expo/expo-github-action@v9
+        with:
+          eas-version: latest
+          eas-cache: false
+          token: ${{ secrets.EXPO_TOKEN }}
+
+      - name: Install dependencies
+        if: steps.diff.outputs.should_build == 'true'
+        run: npm ci
+
+      - name: Typecheck and test
+        if: steps.diff.outputs.should_build == 'true'
+        run: |
+          npm run typecheck
+          npm test
+
+      - name: Build Android APK (production)
+        if: steps.diff.outputs.should_build == 'true'
+        run: |
+          mkdir -p build
+          eas build \
+            --platform android \
+            --profile production \
+            --local \
+            --output "$GITHUB_WORKSPACE/mobile/build/lumina-photos-production.apk" \
+            --non-interactive \
+            --freeze-credentials
+
+      - name: Reuse APK from previous release
+        if: steps.diff.outputs.should_build == 'false'
+        working-directory: ${{ github.workspace }}
+        env:
+          GH_TOKEN: ${{ github.token }}
+          PREV_TAG: ${{ steps.diff.outputs.prev_tag }}
+        run: |
+          mkdir -p mobile/build
+          gh release download "$PREV_TAG" --pattern "lumina-photos-production.apk" --dir mobile/build
+
+      - name: Upload APK artifact
+        uses: actions/upload-artifact@v7
+        with:
+          name: release-android-apk
+          path: mobile/build/lumina-photos-production.apk
+          if-no-files-found: error
+
   release:
     name: Publish GitHub Release
-    needs: build
+    needs: [build, mobile-apk]
     if: startsWith(github.ref, 'refs/tags/v') || (github.event_name == 'workflow_dispatch' && inputs.tag != '')
     runs-on: ubuntu-latest
     steps:
@@ -133,7 +249,7 @@ jobs:
 
       - name: Generate SHA-256 checksums
         working-directory: artifacts
-        run: sha256sum *.tar.gz *.zip > SHA256SUMS.txt
+        run: sha256sum *.tar.gz *.zip *.apk > SHA256SUMS.txt
 
       - name: Create GitHub Release
         uses: softprops/action-gh-release@v2
@@ -143,4 +259,5 @@ jobs:
           files: |
             artifacts/*.tar.gz
             artifacts/*.zip
+            artifacts/*.apk
             artifacts/SHA256SUMS.txt
