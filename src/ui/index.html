@@ -1870,7 +1870,9 @@ function setupDialogAndPopoverFallbacks() {
 
   for (const dialog of document.querySelectorAll('dialog')) {
     dialog.addEventListener('close', () => {
-      dialog.returnValue = '';
+      if (dialog.id !== 'confirmModal' && dialog.id !== 'inputModal') {
+        dialog.returnValue = '';
+      }
       if (dialog.id === 'lightbox') {
         document.getElementById('lbMediaWrap').innerHTML = '';
         cleanupViewTransitionNames();

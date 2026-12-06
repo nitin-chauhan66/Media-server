@@ -898,24 +898,6 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({ visible, onClose }
                 </Pressable>
 
                 <View style={[styles.divider, { backgroundColor: colors.outlineVariant }]} />
-                <View style={styles.switchRow}>
-                  <View style={{ flex: 1 }}>
-                    <Text style={[styles.rowTitle, { color: colors.onSurface }]}>
-                      Open self-registration
-                    </Text>
-                    <Text style={[styles.rowSub, { color: colors.onSurfaceVariant }]}>
-                      Allow anyone to register without an invite code
-                    </Text>
-                  </View>
-                  <Switch
-                    value={allowRegistration}
-                    disabled={regToggleBusy}
-                    onValueChange={handleToggleAllowRegistration}
-                    trackColor={{ false: colors.outlineVariant, true: colors.primary }}
-                  />
-                </View>
-
-                <View style={[styles.divider, { backgroundColor: colors.outlineVariant }]} />
                 <View style={{ flexDirection: 'row', justifyContent: 'space-between', alignItems: 'center' }}>
                   <Text style={[styles.rowTitle, { color: colors.onSurface }]}>Invite Tokens</Text>
                   <Pressable onPress={handleCreateInvite} disabled={inviteBusy}>
