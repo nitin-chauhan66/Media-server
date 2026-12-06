@@ -159,7 +159,7 @@ export const AuthScreen: React.FC = () => {
               {error ? (
                 <View style={[styles.errBox, { backgroundColor: colors.errorContainer }]}>
                   <MaterialIcons name="error-outline" size={18} color={colors.onErrorContainer} />
-                  <Text style={[styles.errText, { color: colors.onErrorContainer }]}>{error}</Text>
+                  <Text selectable style={[styles.errText, { color: colors.onErrorContainer }]}>{error}</Text>
                 </View>
               ) : null}
 
@@ -187,6 +187,7 @@ export const AuthScreen: React.FC = () => {
                 >
                   <MaterialIcons name="dns" size={15} color={colors.primary} />
                   <Text
+                    selectable
                     style={[styles.serverChipText, { color: colors.onSurface }]}
                     numberOfLines={1}
                   >
@@ -309,7 +310,7 @@ export const AuthScreen: React.FC = () => {
               {error ? (
                 <View style={[styles.errBox, { backgroundColor: colors.errorContainer }]}>
                   <MaterialIcons name="error-outline" size={18} color={colors.onErrorContainer} />
-                  <Text style={[styles.errText, { color: colors.onErrorContainer }]}>{error}</Text>
+                  <Text selectable style={[styles.errText, { color: colors.onErrorContainer }]}>{error}</Text>
                 </View>
               ) : null}
 

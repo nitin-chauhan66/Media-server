@@ -68,6 +68,7 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({ visible, onClose }
   const [newUserQuotaGb, setNewUserQuotaGb] = useState('');
   const [userBusy, setUserBusy] = useState(false);
   const [adminInvites, setAdminInvites] = useState<InviteInfo[]>([]);
+  const [inviteBusy, setInviteBusy] = useState(false);
   const [switchingId, setSwitchingId] = useState<string | null>(null);
 
   const loadAdminUsers = async () => {
@@ -187,12 +188,16 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({ visible, onClose }
   };
 
   const handleCreateInvite = async () => {
+    if (inviteBusy) return;
+    setInviteBusy(true);
     try {
       const res = await client.createInvite({ expiresHours: 72 });
       await loadAdminUsers();
       Alert.alert('Invite Token Created (72h)', res.token);
     } catch (err) {
       Alert.alert('Invite failed', err instanceof Error ? err.message : 'Unable to create invite');
+    } finally {
+      setInviteBusy(false);
     }
   };
 
@@ -304,7 +309,11 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({ visible, onClose }
                 <Text style={[styles.accountName, { color: colors.onSurface }]}>
                   {user?.display_name || user?.username}
                 </Text>
-                <Text style={[styles.accountSub, { color: colors.onSurfaceVariant }]} numberOfLines={1}>
+                <Text
+                  selectable
+                  style={[styles.accountSub, { color: colors.onSurfaceVariant }]}
+                  numberOfLines={1}
+                >
                   @{user?.username} {user?.is_admin ? '• Admin' : ''} • {serverUrl}
                 </Text>
               </View>
@@ -601,7 +610,13 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({ visible, onClose }
                   {systemSpecs.device.disk_available_gb} GB • FFmpeg:{' '}
                   {systemSpecs.device.ffmpeg_available ? 'Yes' : 'No'}
                 </Text>
-                <Text style={[styles.rowSub, { color: colors.onSurfaceVariant, marginTop: 4 }]}>
+                <Text
+                  selectable
+                  style={[
+                    styles.rowSub,
+                    { color: colors.onSurfaceVariant, marginTop: 4, fontVariant: ['tabular-nums'] },
+                  ]}
+                >
                   Library: {systemSpecs.library.total_photos} photos,{' '}
                   {systemSpecs.library.total_videos} videos (
                   {formatBytes(systemSpecs.library.total_size_bytes)}
@@ -842,8 +857,10 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({ visible, onClose }
                 <View style={[styles.divider, { backgroundColor: colors.outlineVariant }]} />
                 <View style={{ flexDirection: 'row', justifyContent: 'space-between', alignItems: 'center' }}>
                   <Text style={[styles.rowTitle, { color: colors.onSurface }]}>Invite Tokens</Text>
-                  <Pressable onPress={handleCreateInvite}>
-                    <Text style={{ color: colors.primary, fontWeight: '600', fontSize: 13 }}>+ Generate</Text>
+                  <Pressable onPress={handleCreateInvite} disabled={inviteBusy}>
+                    <Text style={{ color: colors.primary, fontWeight: '600', fontSize: 13 }}>
+                      {inviteBusy ? 'Generating...' : '+ Generate'}
+                    </Text>
                   </Pressable>
                 </View>
                 {adminInvites.map((inv) => (

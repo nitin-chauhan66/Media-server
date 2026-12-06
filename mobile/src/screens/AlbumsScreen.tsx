@@ -171,11 +171,14 @@ export const AlbumsScreen: React.FC = () => {
   const [albumShares, setAlbumShares] = useState<AlbumShareInfo[]>([]);
   const [shareLinks, setShareLinks] = useState<ShareLinkInfo[]>([]);
   const [shareUsername, setShareUsername] = useState('');
+  const [shareBusy, setShareBusy] = useState(false);
+  const [shareError, setShareError] = useState<string | null>(null);
 
   const openShareModal = useCallback(
     async (album: Album) => {
       setShareTarget(album);
       setShareUsername('');
+      setShareError(null);
       try {
         const [shares, links] = await Promise.all([
           client.listAlbumShares(album.id),
@@ -183,46 +186,63 @@ export const AlbumsScreen: React.FC = () => {
         ]);
         setAlbumShares(shares);
         setShareLinks(links);
-      } catch {
+      } catch (err) {
         setAlbumShares([]);
         setShareLinks([]);
+        setShareError(err instanceof Error ? err.message : 'Unable to load sharing settings');
       }
     },
     [client],
   );
 
   const handleAddShare = useCallback(async () => {
-    if (!shareTarget || !shareUsername.trim()) return;
+    if (!shareTarget || !shareUsername.trim() || shareBusy) return;
+    setShareBusy(true);
+    setShareError(null);
     try {
       await client.addAlbumShare(shareTarget.id, shareUsername.trim());
       setShareUsername('');
       const shares = await client.listAlbumShares(shareTarget.id);
       setAlbumShares(shares);
     } catch (err) {
-      Alert.alert('Share failed', err instanceof Error ? err.message : 'Unable to share');
+      setShareError(err instanceof Error ? err.message : 'Unable to share');
+    } finally {
+      setShareBusy(false);
     }
-  }, [client, shareTarget, shareUsername]);
+  }, [client, shareTarget, shareUsername, shareBusy]);
 
   const handleRemoveShare = useCallback(
     async (userId: string) => {
-      if (!shareTarget) return;
-      await client.removeAlbumShare(shareTarget.id, userId);
-      setAlbumShares((prev) => prev.filter((s) => s.user_id !== userId));
+      if (!shareTarget || shareBusy) return;
+      setShareBusy(true);
+      setShareError(null);
+      try {
+        await client.removeAlbumShare(shareTarget.id, userId);
+        setAlbumShares((prev) => prev.filter((s) => s.user_id !== userId));
+      } catch (err) {
+        setShareError(err instanceof Error ? err.message : 'Unable to remove share');
+      } finally {
+        setShareBusy(false);
+      }
     },
-    [client, shareTarget],
+    [client, shareTarget, shareBusy],
   );
 
   const handleCreateShareLink = useCallback(async () => {
-    if (!shareTarget) return;
+    if (!shareTarget || shareBusy) return;
+    setShareBusy(true);
+    setShareError(null);
     try {
       const link = await client.createShareLink(shareTarget.id);
       setShareLinks((prev) => [link, ...prev]);
       const url = serverUrl ? `${serverUrl}/?share=${link.token}` : link.token;
       Alert.alert('Public Share Link', url);
     } catch (err) {
-      Alert.alert('Link failed', err instanceof Error ? err.message : 'Unable to create link');
+      setShareError(err instanceof Error ? err.message : 'Unable to create link');
+    } finally {
+      setShareBusy(false);
     }
-  }, [client, shareTarget, serverUrl]);
+  }, [client, shareTarget, serverUrl, shareBusy]);
 
   const handleDeleteShareLink = useCallback(
     async (linkId: string) => {
@@ -580,6 +600,11 @@ export const AlbumsScreen: React.FC = () => {
                 <Text style={[styles.dialogTitle, { color: colors.onSurface }]}>
                   Share "{shareTarget?.name}"
                 </Text>
+                {shareError ? (
+                  <Text selectable style={{ color: colors.error, fontSize: 12, marginBottom: 8 }}>
+                    {shareError}
+                  </Text>
+                ) : null}
                 <View style={{ flexDirection: 'row', gap: 8, marginBottom: 12 }}>
                   <TextInput
                     value={shareUsername}
@@ -595,9 +620,12 @@ export const AlbumsScreen: React.FC = () => {
                   />
                   <Pressable
                     onPress={handleAddShare}
+                    disabled={shareBusy}
                     style={[styles.dialogPrimary, { backgroundColor: colors.primary }]}
                   >
-                    <Text style={{ color: colors.onPrimary, fontWeight: '600' }}>Add</Text>
+                    <Text style={{ color: colors.onPrimary, fontWeight: '600' }}>
+                      {shareBusy ? '...' : 'Add'}
+                    </Text>
                   </Pressable>
                 </View>
 
@@ -616,16 +644,19 @@ export const AlbumsScreen: React.FC = () => {
                 <View style={{ marginTop: 12, gap: 6 }}>
                   <Pressable
                     onPress={handleCreateShareLink}
+                    disabled={shareBusy}
                     style={[styles.dialogPrimary, { backgroundColor: colors.surfaceContainer, alignItems: 'center' }]}
                   >
-                    <Text style={{ color: colors.primary, fontWeight: '600' }}>Create public link</Text>
+                    <Text style={{ color: colors.primary, fontWeight: '600' }}>
+                      {shareBusy ? 'Creating...' : 'Create public link'}
+                    </Text>
                   </Pressable>
                   {shareLinks.map((l) => (
                     <View
                       key={l.id}
                       style={{ flexDirection: 'row', justifyContent: 'space-between', paddingVertical: 4 }}
                     >
-                      <Text style={{ color: colors.onSurfaceVariant, fontSize: 12 }} numberOfLines={1}>
+                      <Text selectable style={{ color: colors.onSurfaceVariant, fontSize: 12 }} numberOfLines={1}>
                         Link {l.token.slice(0, 12)}...
                       </Text>
                       <Pressable onPress={() => handleDeleteShareLink(l.id)}>
