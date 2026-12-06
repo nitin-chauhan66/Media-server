@@ -6,11 +6,11 @@ use crate::db::Database;
 use crate::hardware::DeviceProfile;
 use crate::media::{MediaEngine, ThumbSize};
 use crate::models::{
-    AlbumItemsRequest, BatchMediaRequest, ChangePasswordRequest, CheckHashesRequest,
-    CheckHashesResponse, CreateAlbumRequest, CreateInviteRequest, CreateShareLinkRequest,
-    CreateUserRequest, LoginRequest, MediaItem, MediaQuery, MediaSyncQuery, RegisterRequest,
-    SetupRequest, ShareAlbumRequest, ThumbSizeQuery, UpdateAlbumRequest, UpdateMediaRequest,
-    UpdateUserRequest,
+    AlbumItemsRequest, AuthSettingsRequest, BatchMediaRequest, ChangePasswordRequest,
+    CheckHashesRequest, CheckHashesResponse, CreateAlbumRequest, CreateInviteRequest,
+    CreateShareLinkRequest, CreateUserRequest, LoginRequest, MediaItem, MediaQuery,
+    MediaSyncQuery, RegisterRequest, SetupRequest, ShareAlbumRequest, ThumbSizeQuery,
+    UpdateAlbumRequest, UpdateMediaRequest, UpdateUserRequest,
 };
 use axum::{
     body::Body,
@@ -113,6 +113,7 @@ pub fn build_router(state: Arc<AppState>) -> Router {
         .route("/api/health", get(health_check))
         // Authentication routes
         .route("/api/auth/status", get(auth_status))
+        .route("/api/auth/settings", patch(update_auth_settings))
         .route("/api/auth/setup", post(auth_setup))
         .route("/api/auth/register", post(auth_register))
         .route("/api/auth/login", post(auth_login))
@@ -399,7 +400,10 @@ async fn auth_status(
     headers: HeaderMap,
 ) -> Result<impl IntoResponse, AppError> {
     let db = state.db.clone();
-    let user_count = tokio::task::spawn_blocking(move || db.user_count()).await??;
+    let (user_count, allow_registration) = tokio::task::spawn_blocking(move || {
+        Ok::<_, anyhow::Error>((db.user_count()?, db.get_allow_registration()?))
+    })
+    .await??;
     let needs_setup = user_count == 0;
 
     let mut current_user = None;
@@ -413,8 +417,27 @@ async fn auth_status(
     Ok(Json(json!({
         "authenticated": current_user.is_some(),
         "needs_setup": needs_setup,
+        "allow_registration": allow_registration,
         "user": current_user,
     })))
+}
+
+async fn update_auth_settings(
+    State(state): State<Arc<AppState>>,
+    AuthUser(user): AuthUser,
+    Json(req): Json<AuthSettingsRequest>,
+) -> Result<impl IntoResponse, AppError> {
+    if !user.is_admin {
+        return Ok((
+            StatusCode::FORBIDDEN,
+            Json(json!({ "error": "Admin privileges required" })),
+        )
+            .into_response());
+    }
+    let db = state.db.clone();
+    let allowed = req.allow_registration;
+    tokio::task::spawn_blocking(move || db.set_allow_registration(allowed)).await??;
+    Ok(Json(json!({ "allow_registration": allowed })).into_response())
 }
 
 async fn auth_setup(
@@ -1477,14 +1500,11 @@ async fn auth_register(
         )
             .into_response());
     }
-    let invite_token = req.token.trim().to_string();
-    if invite_token.is_empty() {
-        return Ok((
-            StatusCode::BAD_REQUEST,
-            Json(json!({ "error": "Invite token is required" })),
-        )
-            .into_response());
-    }
+    let invite_token = req
+        .token
+        .as_deref()
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty());
 
     let limit_key = rate_limit_key(&headers, "register");
     if let Some(wait_secs) = state.login_limiter.check_limited(&limit_key) {
@@ -1499,7 +1519,6 @@ async fn auth_register(
             .unwrap());
     }
 
-    let invite_hash = hash_session_token(&invite_token);
     let display_name = req
         .display_name
         .map(|s| s.trim().to_string())
@@ -1509,34 +1528,59 @@ async fn auth_register(
     let ttl_secs = state.session_ttl_secs;
     let db = state.db.clone();
 
-    let created = tokio::task::spawn_blocking(move || -> anyhow::Result<Option<_>> {
-        let hash = hash_password_with_memory(&password, mem_kib)?;
-        let Some(user) = db.redeem_invite_and_create_user(
-            &invite_hash,
-            &username,
-            display_name.as_deref(),
-            &hash,
-        )? else {
-            return Ok(None);
+    enum RegOutcome {
+        Ok((crate::models::UserInfo, String)),
+        InvalidInvite,
+        RegistrationDisabled,
+    }
+
+    let created = tokio::task::spawn_blocking(move || -> anyhow::Result<RegOutcome> {
+        let user = if let Some(ref tok) = invite_token {
+            let invite_hash = hash_session_token(tok);
+            let hash = hash_password_with_memory(&password, mem_kib)?;
+            let Some(u) = db.redeem_invite_and_create_user(
+                &invite_hash,
+                &username,
+                display_name.as_deref(),
+                &hash,
+            )? else {
+                return Ok(RegOutcome::InvalidInvite);
+            };
+            u
+        } else {
+            if !db.get_allow_registration()? {
+                return Ok(RegOutcome::RegistrationDisabled);
+            }
+            let hash = hash_password_with_memory(&password, mem_kib)?;
+            db.create_user(&username, display_name.as_deref(), &hash, false)?
         };
+
         let raw_token = generate_session_token();
         let token_hash = hash_session_token(&raw_token);
         let expires_at = (Timestamp::now() + SignedDuration::from_secs(ttl_secs)).to_string();
         db.create_session(&token_hash, &user.id, &expires_at)?;
-        Ok(Some((user, raw_token)))
+        Ok(RegOutcome::Ok((user, raw_token)))
     })
     .await;
 
     let (user, raw_token) = match created {
-        Ok(Ok(Some(pair))) => {
+        Ok(Ok(RegOutcome::Ok(pair))) => {
             state.login_limiter.clear(&limit_key);
             pair
         }
-        Ok(Ok(None)) => {
+        Ok(Ok(RegOutcome::InvalidInvite)) => {
             state.login_limiter.record_failure(&limit_key);
             return Ok((
                 StatusCode::BAD_REQUEST,
                 Json(json!({ "error": "Invalid, expired, or already used invite token" })),
+            )
+                .into_response());
+        }
+        Ok(Ok(RegOutcome::RegistrationDisabled)) => {
+            state.login_limiter.record_failure(&limit_key);
+            return Ok((
+                StatusCode::FORBIDDEN,
+                Json(json!({ "error": "Public registration is disabled; an invite code is required" })),
             )
                 .into_response());
         }

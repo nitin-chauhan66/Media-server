@@ -161,6 +161,10 @@ impl Database {
                 created_at TEXT NOT NULL,
                 FOREIGN KEY (user_id) REFERENCES users(id) ON DELETE CASCADE
             );
+            CREATE TABLE IF NOT EXISTS app_settings (
+                key TEXT PRIMARY KEY,
+                value TEXT NOT NULL
+            );
             CREATE INDEX IF NOT EXISTS idx_sessions_user ON sessions(user_id);
             CREATE INDEX IF NOT EXISTS idx_sessions_expires ON sessions(expires_at);",
         )?;
@@ -1494,6 +1498,28 @@ impl Database {
             |r| r.get(0),
         )?;
         Ok(used)
+    }
+
+    pub fn get_allow_registration(&self) -> Result<bool> {
+        let conn = self.lock_conn()?;
+        let val: Option<String> = conn
+            .query_row(
+                "SELECT value FROM app_settings WHERE key = 'allow_registration' LIMIT 1",
+                [],
+                |r| r.get(0),
+            )
+            .optional()?;
+        Ok(matches!(val.as_deref(), Some("true" | "1")))
+    }
+
+    pub fn set_allow_registration(&self, allowed: bool) -> Result<()> {
+        let conn = self.lock_conn()?;
+        let val = if allowed { "true" } else { "false" };
+        conn.execute(
+            "INSERT OR REPLACE INTO app_settings (key, value) VALUES ('allow_registration', ?1)",
+            params![val],
+        )?;
+        Ok(())
     }
 
     pub fn create_invite(

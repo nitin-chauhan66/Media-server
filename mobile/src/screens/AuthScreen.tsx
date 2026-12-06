@@ -24,6 +24,7 @@ export const AuthScreen: React.FC = () => {
 
   const [serverInput, setServerInput] = useState(initialUrl ?? '');
   const [step, setStep] = useState<'server' | 'login' | 'setup' | 'register'>('server');
+  const [allowRegistration, setAllowRegistration] = useState(false);
   const [inviteToken, setInviteToken] = useState('');
   const [username, setUsername] = useState('');
   const [password, setPassword] = useState('');
@@ -45,6 +46,7 @@ export const AuthScreen: React.FC = () => {
       await probe.health();
       const status = await probe.authStatus();
       setServerInput(norm);
+      setAllowRegistration(!!status.allow_registration);
       setStep(status.needs_setup ? 'setup' : 'login');
     } catch (err) {
       setError(
@@ -67,7 +69,7 @@ export const AuthScreen: React.FC = () => {
       setError('Password must be at least 6 characters.');
       return;
     }
-    if (step === 'register' && !inviteToken.trim()) {
+    if (step === 'register' && !allowRegistration && !inviteToken.trim()) {
       setError('Invite code is required.');
       return;
     }
@@ -81,7 +83,7 @@ export const AuthScreen: React.FC = () => {
           ? await client.setup(cleanUser, password, displayName.trim() || undefined)
           : step === 'register'
             ? await client.register(
-                inviteToken.trim(),
+                inviteToken.trim() || undefined,
                 cleanUser,
                 password,
                 displayName.trim() || undefined,
@@ -201,18 +203,20 @@ export const AuthScreen: React.FC = () => {
                 {step === 'setup'
                   ? 'Create administrator account'
                   : step === 'register'
-                    ? 'Create invited account'
+                    ? (allowRegistration ? 'Create account' : 'Create invited account')
                     : 'Sign in'}
               </Text>
               <Text style={[styles.cardDesc, { color: colors.onSurfaceVariant }]}>
                 {step === 'setup'
                   ? 'First-run setup: create your primary account on this server.'
                   : step === 'register'
-                    ? 'Enter your invite code and choose your credentials.'
+                    ? (allowRegistration
+                        ? 'Choose a username and password to create your account.'
+                        : 'Enter your invite code and choose your credentials.')
                     : 'Sign in with your Lumina Photos account.'}
               </Text>
 
-              {step === 'register' ? (
+              {step === 'register' && !allowRegistration ? (
                 <>
                   <Text style={[styles.label, { color: colors.onSurfaceVariant }]}>Invite code</Text>
                   <TextInput
@@ -339,7 +343,9 @@ export const AuthScreen: React.FC = () => {
                   <Text style={{ color: colors.primary, fontWeight: '600', fontSize: 13 }}>
                     {step === 'register'
                       ? 'Already have an account? Sign in'
-                      : 'Have an invite code? Create account'}
+                      : (allowRegistration
+                          ? 'Create an account'
+                          : 'Have an invite code? Create account')}
                   </Text>
                 </Pressable>
               ) : null}

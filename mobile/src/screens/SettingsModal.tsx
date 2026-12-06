@@ -69,15 +69,22 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({ visible, onClose }
   const [userBusy, setUserBusy] = useState(false);
   const [adminInvites, setAdminInvites] = useState<InviteInfo[]>([]);
   const [inviteBusy, setInviteBusy] = useState(false);
+  const [allowRegistration, setAllowRegistration] = useState(false);
+  const [regToggleBusy, setRegToggleBusy] = useState(false);
   const [switchingId, setSwitchingId] = useState<string | null>(null);
 
   const loadAdminUsers = async () => {
     if (!user?.is_admin) return;
     setUsersLoading(true);
     try {
-      const [list, invites] = await Promise.all([client.listUsers(), client.listInvites()]);
+      const [list, invites, status] = await Promise.all([
+        client.listUsers(),
+        client.listInvites(),
+        client.authStatus(),
+      ]);
       setAdminUsers(list);
       setAdminInvites(invites);
+      setAllowRegistration(!!status.allow_registration);
     } catch {
       // Ignore transient fetch errors
     } finally {
@@ -184,6 +191,24 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({ visible, onClose }
       Alert.alert('Create failed', err instanceof Error ? err.message : 'Unable to create user');
     } finally {
       setUserBusy(false);
+    }
+  };
+
+  const handleToggleAllowRegistration = async (next: boolean) => {
+    if (regToggleBusy) return;
+    setRegToggleBusy(true);
+    setAllowRegistration(next);
+    try {
+      const res = await client.updateAuthSettings(next);
+      setAllowRegistration(res.allow_registration);
+    } catch (err) {
+      setAllowRegistration(!next);
+      Alert.alert(
+        'Update failed',
+        err instanceof Error ? err.message : 'Unable to update registration setting',
+      );
+    } finally {
+      setRegToggleBusy(false);
     }
   };
 
@@ -791,6 +816,24 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({ visible, onClose }
                 )}
 
                 <View style={[styles.divider, { backgroundColor: colors.outlineVariant }]} />
+                <View style={styles.switchRow}>
+                  <View style={{ flex: 1 }}>
+                    <Text style={[styles.rowTitle, { color: colors.onSurface }]}>
+                      Open self-registration
+                    </Text>
+                    <Text style={[styles.rowSub, { color: colors.onSurfaceVariant }]}>
+                      Allow anyone to register without an invite code
+                    </Text>
+                  </View>
+                  <Switch
+                    value={allowRegistration}
+                    disabled={regToggleBusy}
+                    onValueChange={handleToggleAllowRegistration}
+                    trackColor={{ false: colors.outlineVariant, true: colors.primary }}
+                  />
+                </View>
+
+                <View style={[styles.divider, { backgroundColor: colors.outlineVariant }]} />
                 <Text style={[styles.rowTitle, { color: colors.onSurface }]}>Add User</Text>
                 <TextInput
                   value={newUsername}
@@ -853,6 +896,24 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({ visible, onClose }
                     {userBusy ? 'Creating...' : 'Create User'}
                   </Text>
                 </Pressable>
+
+                <View style={[styles.divider, { backgroundColor: colors.outlineVariant }]} />
+                <View style={styles.switchRow}>
+                  <View style={{ flex: 1 }}>
+                    <Text style={[styles.rowTitle, { color: colors.onSurface }]}>
+                      Open self-registration
+                    </Text>
+                    <Text style={[styles.rowSub, { color: colors.onSurfaceVariant }]}>
+                      Allow anyone to register without an invite code
+                    </Text>
+                  </View>
+                  <Switch
+                    value={allowRegistration}
+                    disabled={regToggleBusy}
+                    onValueChange={handleToggleAllowRegistration}
+                    trackColor={{ false: colors.outlineVariant, true: colors.primary }}
+                  />
+                </View>
 
                 <View style={[styles.divider, { backgroundColor: colors.outlineVariant }]} />
                 <View style={{ flexDirection: 'row', justifyContent: 'space-between', alignItems: 'center' }}>

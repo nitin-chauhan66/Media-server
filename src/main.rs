@@ -1885,4 +1885,184 @@ auth:
 
         let _ = std::fs::remove_dir_all(&tmp);
     }
+
+    #[tokio::test]
+    async fn test_admin_controlled_open_registration() {
+        use axum::{
+            body::Body,
+            http::{header, Request, StatusCode},
+        };
+        use http_body_util::BodyExt;
+        use tower::ServiceExt;
+        use uuid::Uuid;
+
+        let tmp = std::env::temp_dir().join(format!("lumina_reg_test_{}", Uuid::new_v4()));
+        let media_dir = tmp.join("media");
+        let thumb_dir = tmp.join("thumbs");
+        let temp_dir = tmp.join("tmp");
+        std::fs::create_dir_all(&media_dir).unwrap();
+        std::fs::create_dir_all(&thumb_dir).unwrap();
+        std::fs::create_dir_all(&temp_dir).unwrap();
+
+        let db = Database::open(&tmp.join("test.db"), 4096).unwrap();
+        let media =
+            MediaEngine::new(db.clone(), media_dir.clone(), thumb_dir, 400, 82, 2, false).unwrap();
+        let profile = DeviceProfile::detect(&media_dir);
+        let state = Arc::new(AppState {
+            db,
+            media,
+            device_profile: profile,
+            temp_dir,
+            session_ttl_secs: 3600,
+            argon2_memory_kib: 4096,
+            max_upload_bytes: 16 * 1024 * 1024,
+            config_path: None,
+            cors_allowed_origins: vec![],
+            login_limiter: Arc::new(LoginRateLimiter::default()),
+        });
+        let app = build_router(state);
+
+        // Setup admin
+        let setup_res = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/api/auth/setup")
+                    .header(header::CONTENT_TYPE, "application/json")
+                    .body(Body::from(
+                        r#"{"username":"admin","password":"password123"}"#,
+                    ))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        let setup_json: serde_json::Value =
+            serde_json::from_slice(&setup_res.into_body().collect().await.unwrap().to_bytes())
+                .unwrap();
+        let admin_token = setup_json["token"].as_str().unwrap().to_string();
+
+        // Open registration without token is disabled by default -> 403
+        let blocked_res = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/api/auth/register")
+                    .header(header::CONTENT_TYPE, "application/json")
+                    .body(Body::from(
+                        r#"{"username":"alice","password":"alicepassword"}"#,
+                    ))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(blocked_res.status(), StatusCode::FORBIDDEN);
+
+        // Admin enables open registration
+        let enable_res = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("PATCH")
+                    .uri("/api/auth/settings")
+                    .header(header::AUTHORIZATION, format!("Bearer {}", admin_token))
+                    .header(header::CONTENT_TYPE, "application/json")
+                    .body(Body::from(r#"{"allow_registration":true}"#))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(enable_res.status(), StatusCode::OK);
+
+        // Auth status reflects allow_registration: true
+        let status_res = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("GET")
+                    .uri("/api/auth/status")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        let status_json: serde_json::Value =
+            serde_json::from_slice(&status_res.into_body().collect().await.unwrap().to_bytes())
+                .unwrap();
+        assert_eq!(status_json["allow_registration"], true);
+
+        // Open registration without token succeeds -> 201 Created (non-admin)
+        let reg_res = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/api/auth/register")
+                    .header(header::CONTENT_TYPE, "application/json")
+                    .body(Body::from(
+                        r#"{"username":"alice","password":"alicepassword","display_name":"Alice"}"#,
+                    ))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(reg_res.status(), StatusCode::CREATED);
+        let reg_json: serde_json::Value =
+            serde_json::from_slice(&reg_res.into_body().collect().await.unwrap().to_bytes())
+                .unwrap();
+        let alice_token = reg_json["token"].as_str().unwrap().to_string();
+        assert_eq!(reg_json["user"]["is_admin"], false);
+        assert_eq!(reg_json["user"]["username"], "alice");
+
+        // Non-admin cannot change auth settings -> 403
+        let member_toggle = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("PATCH")
+                    .uri("/api/auth/settings")
+                    .header(header::AUTHORIZATION, format!("Bearer {}", alice_token))
+                    .header(header::CONTENT_TYPE, "application/json")
+                    .body(Body::from(r#"{"allow_registration":false}"#))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(member_toggle.status(), StatusCode::FORBIDDEN);
+
+        // Admin disables open registration -> subsequent open registration returns 403
+        let disable_res = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("PATCH")
+                    .uri("/api/auth/settings")
+                    .header(header::AUTHORIZATION, format!("Bearer {}", admin_token))
+                    .header(header::CONTENT_TYPE, "application/json")
+                    .body(Body::from(r#"{"allow_registration":false}"#))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(disable_res.status(), StatusCode::OK);
+
+        let blocked2 = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/api/auth/register")
+                    .header(header::CONTENT_TYPE, "application/json")
+                    .body(Body::from(
+                        r#"{"username":"charlie","password":"charliepassword"}"#,
+                    ))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(blocked2.status(), StatusCode::FORBIDDEN);
+
+        let _ = std::fs::remove_dir_all(&tmp);
+    }
 }

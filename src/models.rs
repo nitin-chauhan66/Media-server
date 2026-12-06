@@ -237,10 +237,15 @@ pub struct CreateInviteRequest {
 
 #[derive(Debug, Deserialize)]
 pub struct RegisterRequest {
-    pub token: String,
+    pub token: Option<String>,
     pub username: String,
     pub password: String,
     pub display_name: Option<String>,
+}
+
+#[derive(Debug, Deserialize)]
+pub struct AuthSettingsRequest {
+    pub allow_registration: bool,
 }
 
 #[derive(Debug, Clone, Serialize)]

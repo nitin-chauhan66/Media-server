@@ -82,6 +82,7 @@ export interface AccountProfile {
 export interface AuthStatusResponse {
   authenticated: boolean;
   needs_setup: boolean;
+  allow_registration?: boolean;
   user: UserInfo | null;
 }
 

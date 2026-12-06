@@ -1543,7 +1543,11 @@ try {
       </label>
       <button type="submit" class="btn btn-tonal" style="width:100%;">Create user</button>
     </form>
-    <h3 style="font-size:14px;font-weight:500;margin:16px 0 8px;">Invite Links</h3>
+    <h3 style="font-size:14px;font-weight:500;margin:16px 0 8px;">Registration &amp; Invites</h3>
+    <label style="display:flex;align-items:center;gap:8px;font-size:13px;margin-bottom:10px;cursor:pointer;">
+      <input id="allowRegistrationToggle" type="checkbox" onchange="toggleAllowRegistration(this)">
+      <span>Allow anyone to self-register (without invite)</span>
+    </label>
     <div id="adminInvitesList" style="display:flex;flex-direction:column;gap:6px;margin-bottom:10px;font-size:13px;"></div>
     <button type="button" class="btn btn-tonal" style="width:100%;" onclick="createInviteLink()">Generate invite link (72h)</button>
   </div>
@@ -1608,6 +1612,7 @@ try {
 let state = {
   user: null,
   needsSetup: false,
+  allowRegistration: false,
   registerMode: false,
   publicShareToken: null,
   view: 'photos',
@@ -1983,6 +1988,7 @@ async function checkAuthAndBoot() {
   const res = await fetch('/api/auth/status');
   const data = await res.json();
   state.needsSetup = !!data.needs_setup;
+  state.allowRegistration = !!data.allow_registration;
   state.user = data.user || null;
 
   if (!data.authenticated) {
@@ -2061,24 +2067,30 @@ function toggleInviteRegister() {
 function syncAuthModeUI() {
   const isSetup = state.needsSetup;
   const isReg = !isSetup && state.registerMode;
+  const hasInvite = !!document.getElementById('authInviteToken').value.trim();
+  const needsInvite = isReg && (!state.allowRegistration || hasInvite);
   document.getElementById('authTitle').textContent = isSetup
     ? 'Create admin account'
     : isReg
-      ? 'Create invited account'
+      ? (needsInvite ? 'Create invited account' : 'Create account')
       : 'Sign in';
   document.getElementById('authSubtitle').textContent = isSetup
     ? 'Set up the first administrator account for your Lumina Photos server.'
     : isReg
-      ? 'Enter your invite code and choose a username and password.'
+      ? (needsInvite
+          ? 'Enter your invite code and choose a username and password.'
+          : 'Choose a username and password to create your account.')
       : 'Enter your username and password to view your media library.';
-  document.getElementById('inviteTokenField').style.display = isReg ? 'block' : 'none';
+  document.getElementById('inviteTokenField').style.display = needsInvite ? 'block' : 'none';
   document.getElementById('displayNameField').style.display = (isSetup || isReg) ? 'block' : 'none';
   document.getElementById('authPassword').autocomplete = (isSetup || isReg) ? 'new-password' : 'current-password';
   document.getElementById('authSubmitBtn').textContent = (isSetup || isReg) ? 'Create account' : 'Sign in';
   const toggleBtn = document.getElementById('authInviteToggle');
   if (toggleBtn) {
     toggleBtn.style.display = isSetup ? 'none' : 'inline-flex';
-    toggleBtn.textContent = isReg ? 'Already have an account? Sign in' : 'Have an invite code? Create account';
+    toggleBtn.textContent = isReg
+      ? 'Already have an account? Sign in'
+      : (state.allowRegistration ? 'Create an account' : 'Have an invite code? Create account');
   }
 }
 
@@ -2114,7 +2126,7 @@ async function submitAuth(e) {
   const payload = state.needsSetup
     ? { username, password, display_name: display_name || null }
     : state.registerMode
-      ? { token: invite_token, username, password, display_name: display_name || null }
+      ? { token: invite_token || null, username, password, display_name: display_name || null }
       : { username, password };
 
   submitBtn.disabled = true;
@@ -2802,6 +2814,25 @@ async function deleteUserAccount(userId, username) {
   showSnackbar(`Deleted user "${username}"`);
 }
 
+async function toggleAllowRegistration(checkbox) {
+  const err = document.getElementById('pwError');
+  err.classList.remove('visible');
+  const res = await apiFetch('/api/auth/settings', {
+    method: 'PATCH',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({ allow_registration: checkbox.checked })
+  });
+  const data = await res.json();
+  if (!res.ok) {
+    checkbox.checked = !checkbox.checked;
+    err.textContent = data.error || 'Failed to update registration setting';
+    err.classList.add('visible');
+    return;
+  }
+  state.allowRegistration = !!data.allow_registration;
+  showSnackbar(state.allowRegistration ? 'Open registration enabled' : 'Open registration disabled');
+}
+
 function openAccountModal() {
   const menu = document.getElementById('accountMenu');
   if (menu.matches(':popover-open')) menu.hidePopover();
@@ -2811,6 +2842,8 @@ function openAccountModal() {
   const isAdmin = !!(state.user && state.user.is_admin);
   document.getElementById('adminUsersSection').style.display = isAdmin ? 'block' : 'none';
   if (isAdmin) {
+    const regToggle = document.getElementById('allowRegistrationToggle');
+    if (regToggle) regToggle.checked = !!state.allowRegistration;
     loadAdminUsers();
     loadAdminInvites();
   }

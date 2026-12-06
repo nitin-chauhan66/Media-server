@@ -146,7 +146,7 @@ export class LuminaClient {
   }
 
   async register(
-    token: string,
+    token: string | undefined,
     username: string,
     password: string,
     displayName?: string,
@@ -154,11 +154,18 @@ export class LuminaClient {
     return this.request('/api/auth/register', {
       method: 'POST',
       body: JSON.stringify({
-        token,
+        token: token?.trim() || undefined,
         username,
         password,
         display_name: displayName || undefined,
       }),
+    });
+  }
+
+  async updateAuthSettings(allowRegistration: boolean): Promise<{ allow_registration: boolean }> {
+    return this.request('/api/auth/settings', {
+      method: 'PATCH',
+      body: JSON.stringify({ allow_registration: allowRegistration }),
     });
   }
 
