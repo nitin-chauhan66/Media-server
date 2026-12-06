@@ -1162,7 +1162,7 @@ try {
     <form id="authForm" onsubmit="submitAuth(event)">
       <div class="m3-field" id="inviteTokenField" style="display:none;">
         <label for="authInviteToken">Invite code</label>
-        <input class="m3-input" id="authInviteToken" name="invite_token" type="text" autocomplete="off" placeholder="Paste invite token">
+        <input class="m3-input" id="authInviteToken" name="invite_token" type="text" autocomplete="off" autocorrect="off" autocapitalize="none" spellcheck="false" placeholder="Paste invite token">
       </div>
       <div class="m3-field" id="displayNameField" style="display:none;">
         <label for="authDisplayName">Display name</label>
@@ -1205,7 +1205,7 @@ try {
             aria-describedby="authPasswordHint"
             data-error="authPasswordError"
             placeholder="Enter password">
-          <button type="button" class="m3-input-trailing" onclick="togglePasswordVis('authPassword', this)" aria-label="Show password">
+          <button type="button" class="m3-input-trailing" onclick="togglePasswordVis('authPassword', this)" aria-label="Show password" aria-pressed="false">
             <svg class="icon" viewBox="0 0 24 24" aria-hidden="true"><path d="M12 4.5C7 4.5 2.73 7.61 1 12c1.73 4.39 6 7.5 11 7.5s9.27-3.11 11-7.5c-1.73-4.39-6-7.5-11-7.5zM12 17c-2.76 0-5-2.24-5-5s2.24-5 5-5 5 2.24 5 5-2.24 5-5 5zm0-8c-1.66 0-3 1.34-3 3s1.34 3 3 3 3-1.34 3-3-1.34-3-3-3z"/></svg>
           </button>
         </div>
@@ -1523,7 +1523,7 @@ try {
     <form onsubmit="submitCreateUser(event)">
       <div class="m3-field">
         <label for="addUsername">Username</label>
-        <input class="m3-input" id="addUsername" name="new_username" type="text" autocomplete="off" spellcheck="false" minlength="3" required placeholder="username">
+        <input class="m3-input" id="addUsername" name="new_username" type="text" autocomplete="off" autocorrect="off" autocapitalize="none" spellcheck="false" minlength="3" required placeholder="username">
       </div>
       <div class="m3-field">
         <label for="addUserDisplayName">Display name (optional)</label>
@@ -1562,7 +1562,8 @@ try {
   <h2 style="font-size:14px;font-weight:500;margin-bottom:8px;">Shared with users</h2>
   <div id="albumSharesList" style="display:flex;flex-direction:column;gap:6px;margin-bottom:12px;font-size:13px;"></div>
   <form onsubmit="submitAddAlbumShare(event)" style="display:flex;gap:8px;margin-bottom:18px;">
-    <input class="m3-input" id="shareUsernameInput" type="text" placeholder="Username" required style="flex:1;">
+    <label for="shareUsernameInput" class="visually-hidden">Username</label>
+    <input class="m3-input" id="shareUsernameInput" name="share_username" type="text" autocomplete="off" autocorrect="off" autocapitalize="none" spellcheck="false" placeholder="Username" required style="flex:1;">
     <button type="submit" class="btn btn-tonal">Share</button>
   </form>
 
@@ -1581,7 +1582,7 @@ try {
   <p id="inputModalDesc" class="dialog-desc"></p>
   <form method="dialog">
     <div class="m3-field">
-      <input class="m3-input" id="inputModalField" type="text" autocomplete="off">
+      <input class="m3-input" id="inputModalField" name="input_value" type="text" autocomplete="off" aria-labelledby="inputModalTitle">
     </div>
     <div class="modal-actions">
       <button type="submit" value="cancel" class="btn">Cancel</button>
@@ -2090,12 +2091,14 @@ function togglePasswordVis(id, btn) {
   const el = document.getElementById(id);
   const show = el.type === 'password';
   el.type = show ? 'text' : 'password';
+  btn.setAttribute('aria-pressed', show ? 'true' : 'false');
   btn.setAttribute('aria-label', show ? 'Hide password' : 'Show password');
 }
 
 async function submitAuth(e) {
   e.preventDefault();
   const errEl = document.getElementById('authError');
+  const submitBtn = document.getElementById('authSubmitBtn');
   errEl.classList.remove('visible');
 
   const username = document.getElementById('authUsername').value.trim();
@@ -2114,24 +2117,29 @@ async function submitAuth(e) {
       ? { token: invite_token, username, password, display_name: display_name || null }
       : { username, password };
 
-  const res = await fetch(endpoint, {
-    method: 'POST',
-    headers: { 'Content-Type': 'application/json' },
-    body: JSON.stringify(payload),
-  });
-  const data = await res.json();
-  if (!res.ok) {
-    errEl.textContent = data.error || 'Authentication failed';
-    errEl.classList.add('visible');
-    return;
-  }
+  submitBtn.disabled = true;
+  try {
+    const res = await fetch(endpoint, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify(payload),
+    });
+    const data = await res.json();
+    if (!res.ok) {
+      errEl.textContent = data.error || 'Authentication failed';
+      errEl.classList.add('visible');
+      return;
+    }
 
-  state.user = data.user;
-  state.needsSetup = false;
-  document.getElementById('authPassword').value = '';
-  hideAuthView();
-  updateUserUI();
-  await Promise.all([loadSpecs(), loadView()]);
+    state.user = data.user;
+    state.needsSetup = false;
+    document.getElementById('authPassword').value = '';
+    hideAuthView();
+    updateUserUI();
+    await Promise.all([loadSpecs(), loadView()]);
+  } finally {
+    submitBtn.disabled = false;
+  }
 }
 
 function updateUserUI() {
@@ -2187,11 +2195,14 @@ function setupDelegatedGridHandlers() {
 function confirmAction(title, desc, proceedLabel = 'Confirm') {
   return new Promise((resolve) => {
     const dlg = document.getElementById('confirmModal');
+    dlg.returnValue = '';
     document.getElementById('confirmTitle').textContent = title;
     document.getElementById('confirmDesc').textContent = desc;
     document.getElementById('confirmProceedBtn').textContent = proceedLabel;
     dlg.addEventListener('close', () => {
-      resolve(dlg.returnValue === 'confirm');
+      const confirmed = dlg.returnValue === 'confirm';
+      dlg.returnValue = '';
+      resolve(confirmed);
     }, { once: true });
     dlg.showModal();
   });
@@ -2201,6 +2212,7 @@ function promptAction(title, desc, opts = {}) {
   return new Promise((resolve) => {
     const dlg = document.getElementById('inputModal');
     const field = document.getElementById('inputModalField');
+    dlg.returnValue = '';
     document.getElementById('inputModalTitle').textContent = title;
     document.getElementById('inputModalDesc').textContent = desc || '';
     field.type = opts.type || 'text';
@@ -2208,9 +2220,11 @@ function promptAction(title, desc, opts = {}) {
     field.value = opts.defaultValue || '';
     field.readOnly = !!opts.readOnly;
     dlg.addEventListener('close', () => {
+      const confirmed = dlg.returnValue === 'confirm';
       const val = field.value;
       field.readOnly = false;
-      resolve(dlg.returnValue === 'confirm' ? val : null);
+      dlg.returnValue = '';
+      resolve(confirmed ? val : null);
     }, { once: true });
     dlg.showModal();
     field.focus();
@@ -3035,13 +3049,14 @@ function renderLightbox() {
     <div class="info-row"><div class="info-label">Camera</div><div class="info-val">${escapeHtml(cam)}</div></div>
     <div class="info-row"><div class="info-label">Exposure</div><div class="info-val">${escapeHtml(exposure)}</div></div>
     <div class="info-row"><div class="info-label">Location</div><div class="info-val">${gps}</div></div>
+    ${isPublic ? (item.caption ? `<div class="info-row"><div class="info-label">Caption</div><div class="info-val">${escapeHtml(item.caption)}</div></div>` : '') : `
     <div class="info-row">
       <div class="info-label">Caption</div>
       <form onsubmit="saveCurrentCaption(event)" style="display:flex;gap:6px;margin-top:4px;">
         <input id="lbCaptionInput" type="text" value="${escapeHtml(item.caption || '')}" placeholder="Add a caption..." style="flex:1;min-inline-size:0;padding:6px 10px;border-radius:8px;border:1px solid #3c4043;background:#282a2e;color:#e8eaed;font-size:13px;">
         <button type="submit" class="lb-btn">Save</button>
       </form>
-    </div>
+    </div>`}
     <div class="info-row"><div class="info-label">SHA-256</div><div class="info-val sha-val" style="font-family:monospace;font-size:11px;">${escapeHtml(item.sha256)}</div></div>
   `;
 }
