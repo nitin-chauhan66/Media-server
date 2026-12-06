@@ -387,12 +387,17 @@ impl Database {
         let join_clause = if let Some(ref album_id) = query.album_id {
             where_clauses.push("ai.album_id = ?".to_string());
             bind_values.push(Value::Text(album_id.clone()));
-            where_clauses.push(
-                "(a.owner_id = ? OR EXISTS (SELECT 1 FROM album_shares s WHERE s.album_id = a.id AND s.user_id = ?))"
-                    .to_string(),
-            );
-            bind_values.push(Value::Text(user.id.clone()));
-            bind_values.push(Value::Text(user.id.clone()));
+            if trashed {
+                where_clauses.push("a.owner_id = ?".to_string());
+                bind_values.push(Value::Text(user.id.clone()));
+            } else {
+                where_clauses.push(
+                    "(a.owner_id = ? OR EXISTS (SELECT 1 FROM album_shares s WHERE s.album_id = a.id AND s.user_id = ?))"
+                        .to_string(),
+                );
+                bind_values.push(Value::Text(user.id.clone()));
+                bind_values.push(Value::Text(user.id.clone()));
+            }
             "INNER JOIN album_items ai ON ai.media_id = m.id INNER JOIN albums a ON a.id = ai.album_id"
         } else {
             where_clauses.push("m.owner_id = ?".to_string());
@@ -1243,6 +1248,15 @@ impl Database {
     pub fn delete_sessions_for_user(&self, user_id: &str) -> Result<()> {
         let conn = self.lock_conn()?;
         conn.execute("DELETE FROM sessions WHERE user_id = ?1", params![user_id])?;
+        Ok(())
+    }
+
+    pub fn delete_sessions_for_user_except(&self, user_id: &str, keep_token_hash: &str) -> Result<()> {
+        let conn = self.lock_conn()?;
+        conn.execute(
+            "DELETE FROM sessions WHERE user_id = ?1 AND token_hash != ?2",
+            params![user_id, keep_token_hash],
+        )?;
         Ok(())
     }
 

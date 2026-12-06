@@ -1787,6 +1787,102 @@ auth:
             .unwrap();
         assert_eq!(pub_thumb.status(), StatusCode::OK);
 
+        // Shared user MUST NOT see owner's trashed items in shared album
+        let _ = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("PATCH")
+                    .uri(format!("/api/media/{}", media_id))
+                    .header(header::AUTHORIZATION, format!("Bearer {}", admin_token))
+                    .header(header::CONTENT_TYPE, "application/json")
+                    .body(Body::from(r#"{"is_trashed":true}"#))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        let bob_trashed_shared = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("GET")
+                    .uri(format!("/api/media?album_id={}&trashed=true", album_id))
+                    .header(header::AUTHORIZATION, format!("Bearer {}", bob_token))
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        let bob_ts_json: serde_json::Value = serde_json::from_slice(
+            &bob_trashed_shared.into_body().collect().await.unwrap().to_bytes(),
+        )
+        .unwrap();
+        assert_eq!(bob_ts_json["total"], 0);
+
+        // Changing password revokes other sessions while keeping current session active
+        let bob_login2 = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/api/auth/login")
+                    .header(header::CONTENT_TYPE, "application/json")
+                    .body(Body::from(r#"{"username":"bob","password":"bobpassword"}"#))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        let bob_login2_json: serde_json::Value = serde_json::from_slice(
+            &bob_login2.into_body().collect().await.unwrap().to_bytes(),
+        )
+        .unwrap();
+        let bob_token2 = bob_login2_json["token"].as_str().unwrap().to_string();
+
+        let pw_res = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/api/auth/password")
+                    .header(header::AUTHORIZATION, format!("Bearer {}", bob_token))
+                    .header(header::CONTENT_TYPE, "application/json")
+                    .body(Body::from(
+                        r#"{"current_password":"bobpassword","new_password":"bobpassword2"}"#,
+                    ))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(pw_res.status(), StatusCode::OK);
+
+        let cur_me = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("GET")
+                    .uri("/api/auth/me")
+                    .header(header::AUTHORIZATION, format!("Bearer {}", bob_token))
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(cur_me.status(), StatusCode::OK);
+
+        let other_me = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("GET")
+                    .uri("/api/auth/me")
+                    .header(header::AUTHORIZATION, format!("Bearer {}", bob_token2))
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(other_me.status(), StatusCode::UNAUTHORIZED);
+
         let _ = std::fs::remove_dir_all(&tmp);
     }
 }

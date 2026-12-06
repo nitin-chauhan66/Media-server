@@ -583,6 +583,7 @@ async fn auth_me(AuthUser(user): AuthUser) -> impl IntoResponse {
 async fn auth_change_password(
     State(state): State<Arc<AppState>>,
     AuthUser(user): AuthUser,
+    headers: HeaderMap,
     Json(req): Json<ChangePasswordRequest>,
 ) -> Result<impl IntoResponse, AppError> {
     if req.new_password.len() < 6 {
@@ -596,6 +597,7 @@ async fn auth_change_password(
     let db = state.db.clone();
     let uid = user.id.clone();
     let mem_kib = state.argon2_memory_kib;
+    let keep_hash = extract_token_from_headers(&headers).map(|t| hash_session_token(&t));
     let ok = tokio::task::spawn_blocking(move || -> anyhow::Result<bool> {
         let Some((_, stored_hash)) = db.get_user_with_hash_by_id(&uid)? else {
             return Ok(false);
@@ -604,7 +606,15 @@ async fn auth_change_password(
             return Ok(false);
         }
         let new_hash = hash_password_with_memory(&req.new_password, mem_kib)?;
-        db.update_user_password(&uid, &new_hash)
+        let updated = db.update_user_password(&uid, &new_hash)?;
+        if updated {
+            if let Some(ref keep) = keep_hash {
+                db.delete_sessions_for_user_except(&uid, keep)?;
+            } else {
+                db.delete_sessions_for_user(&uid)?;
+            }
+        }
+        Ok(updated)
     })
     .await??;
 
@@ -1042,24 +1052,14 @@ async fn upload_media(
             continue;
         }
 
-        if let Some(quota_bytes) = user.quota_bytes {
-            let file_len = tokio::fs::metadata(&temp_path)
-                .await
-                .map(|m| m.len() as i64)
-                .unwrap_or(0);
-            let db = state.db.clone();
-            let uid = user.id.clone();
-            let used = tokio::task::spawn_blocking(move || db.get_user_used_bytes(&uid)).await??;
-            if used.saturating_add(file_len) > quota_bytes {
-                let _ = tokio::fs::remove_file(&temp_path).await;
-                errors.push(format!("{}: Storage quota exceeded", filename));
-                continue;
-            }
-        }
-
         match state
             .media
-            .ingest_uploaded_file(temp_path.clone(), filename.clone(), Some(user.id.clone()))
+            .ingest_uploaded_file_with_quota(
+                temp_path.clone(),
+                filename.clone(),
+                Some(user.id.clone()),
+                user.quota_bytes,
+            )
             .await
         {
             Ok(item) => uploaded.push(item),
@@ -1466,6 +1466,19 @@ async fn auth_register(
             .into_response());
     }
 
+    let limit_key = rate_limit_key(&headers, "register");
+    if let Some(wait_secs) = state.login_limiter.check_limited(&limit_key) {
+        return Ok(Response::builder()
+            .status(StatusCode::TOO_MANY_REQUESTS)
+            .header(header::RETRY_AFTER, wait_secs.to_string())
+            .header(header::CONTENT_TYPE, "application/json")
+            .body(Body::from(
+                json!({ "error": format!("Too many failed registration attempts. Try again in {}s.", wait_secs) })
+                    .to_string(),
+            ))
+            .unwrap());
+    }
+
     let invite_hash = hash_session_token(&invite_token);
     let display_name = req
         .display_name
@@ -1495,8 +1508,12 @@ async fn auth_register(
     .await;
 
     let (user, raw_token) = match created {
-        Ok(Ok(Some(pair))) => pair,
+        Ok(Ok(Some(pair))) => {
+            state.login_limiter.clear(&limit_key);
+            pair
+        }
         Ok(Ok(None)) => {
+            state.login_limiter.record_failure(&limit_key);
             return Ok((
                 StatusCode::BAD_REQUEST,
                 Json(json!({ "error": "Invalid, expired, or already used invite token" })),

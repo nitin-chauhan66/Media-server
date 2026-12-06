@@ -203,12 +203,13 @@ impl MediaEngine {
         self.media_dir.join(relative_path)
     }
 
-    /// Ingest an uploaded file from a temporary path into the managed media library.
-    pub async fn ingest_uploaded_file(
+    /// Ingest an uploaded file from a temporary path, checking `quota_bytes` only after SHA-256 deduplication.
+    pub async fn ingest_uploaded_file_with_quota(
         &self,
         temp_path: PathBuf,
         original_filename: String,
         owner_id: Option<String>,
+        quota_bytes: Option<i64>,
     ) -> Result<MediaItem> {
         let uid = owner_id.ok_or_else(|| anyhow::anyhow!("Owner ID is required for upload"))?;
         let ext = Path::new(&original_filename)
@@ -238,6 +239,23 @@ impl MediaEngine {
         if let Some(existing) = existing {
             let _ = tokio::fs::remove_file(&temp_path).await;
             return Ok(existing);
+        }
+
+        if let Some(quota) = quota_bytes {
+            let file_len = tokio::fs::metadata(&temp_path)
+                .await
+                .map(|m| m.len() as i64)
+                .unwrap_or(0);
+            let used = tokio::task::spawn_blocking({
+                let db = self.db.clone();
+                let owner = uid.clone();
+                move || db.get_user_used_bytes(&owner)
+            })
+            .await??;
+            if used.saturating_add(file_len) > quota {
+                let _ = tokio::fs::remove_file(&temp_path).await;
+                return Err(anyhow::anyhow!("Storage quota exceeded"));
+            }
         }
 
         let safe_name = sanitize_filename(&original_filename);

@@ -1575,6 +1575,21 @@ try {
   </div>
 </dialog>
 
+<!-- Native Prompt Dialog -->
+<dialog id="inputModal" closedby="any" aria-labelledby="inputModalTitle">
+  <h1 id="inputModalTitle" class="dialog-title">Input</h1>
+  <p id="inputModalDesc" class="dialog-desc"></p>
+  <form method="dialog">
+    <div class="m3-field">
+      <input class="m3-input" id="inputModalField" type="text" autocomplete="off">
+    </div>
+    <div class="modal-actions">
+      <button type="submit" value="cancel" class="btn">Cancel</button>
+      <button type="submit" value="confirm" class="btn btn-filled" autofocus>OK</button>
+    </div>
+  </form>
+</dialog>
+
 <!-- Native Destructive Confirmation Dialog -->
 <dialog id="confirmModal" closedby="any" aria-labelledby="confirmTitle">
   <h1 id="confirmTitle" class="dialog-title">Confirm action</h1>
@@ -2011,11 +2026,14 @@ async function bootPublicShare(token) {
   state.items.forEach((item, index) => {
     const ratio = (item.width && item.height) ? Math.max(0.55, Math.min(2.2, item.width / item.height)) : 1.2;
     const thumbUrl = `/api/share/${encodeURIComponent(token)}/media/${encodeURIComponent(item.id)}/thumb`;
-    const fileUrl = `/api/share/${encodeURIComponent(token)}/media/${encodeURIComponent(item.id)}/file`;
+    const videoBadge = item.kind === 'video'
+      ? `<div class="video-badge">▶ ${item.duration_secs ? formatDuration(item.duration_secs) : 'Video'}</div>`
+      : '';
     html += `
-      <a class="media-card" style="--ratio:${ratio.toFixed(3)};display:block;" href="${fileUrl}" target="_blank" rel="noopener">
+      <div class="media-card" style="--ratio:${ratio.toFixed(3)}" data-id="${escapeHtml(item.id)}" data-index="${index}">
         ${item.has_thumb ? `<img src="${thumbUrl}" loading="lazy" alt="${escapeHtml(item.filename)}">` : `<div class="video-placeholder"><span>${escapeHtml(item.filename)}</span></div>`}
-      </a>`;
+        ${videoBadge}
+      </div>`;
   });
   html += '</div>';
   contentEl.innerHTML = html;
@@ -2176,6 +2194,27 @@ function confirmAction(title, desc, proceedLabel = 'Confirm') {
       resolve(dlg.returnValue === 'confirm');
     }, { once: true });
     dlg.showModal();
+  });
+}
+
+function promptAction(title, desc, opts = {}) {
+  return new Promise((resolve) => {
+    const dlg = document.getElementById('inputModal');
+    const field = document.getElementById('inputModalField');
+    document.getElementById('inputModalTitle').textContent = title;
+    document.getElementById('inputModalDesc').textContent = desc || '';
+    field.type = opts.type || 'text';
+    field.placeholder = opts.placeholder || '';
+    field.value = opts.defaultValue || '';
+    field.readOnly = !!opts.readOnly;
+    dlg.addEventListener('close', () => {
+      const val = field.value;
+      field.readOnly = false;
+      resolve(dlg.returnValue === 'confirm' ? val : null);
+    }, { once: true });
+    dlg.showModal();
+    field.focus();
+    if (opts.readOnly) field.select();
   });
 }
 
@@ -2616,7 +2655,11 @@ async function loadAdminUsers() {
 }
 
 async function setUserQuota(userId, username) {
-  const input = window.prompt(`Enter storage quota in GB for "${username}" (0 or empty = Unlimited):`);
+  const input = await promptAction(
+    `Storage Quota for "${username}"`,
+    'Enter storage quota in GB (0 or empty for unlimited).',
+    { type: 'number', placeholder: 'e.g. 10' }
+  );
   if (input === null) return;
   const gb = parseFloat(input.trim() || '0');
   if (Number.isNaN(gb) || gb < 0) return;
@@ -2666,7 +2709,10 @@ async function createInviteLink() {
   const url = `${window.location.origin}/?invite=${encodeURIComponent(data.token)}`;
   try { await navigator.clipboard.writeText(url); } catch (_) {}
   loadAdminInvites();
-  window.prompt('Invite link created (copied to clipboard):', url);
+  await promptAction('Invite Link Created', 'Copied to clipboard (valid for 72 hours):', {
+    defaultValue: url,
+    readOnly: true
+  });
 }
 
 async function revokeInvite(inviteId) {
@@ -2693,7 +2739,11 @@ async function toggleUserRole(userId, nextIsAdmin) {
 }
 
 async function resetUserPassword(userId, username) {
-  const nextPw = window.prompt(`Enter new password for "${username}" (min 6 characters):`);
+  const nextPw = await promptAction(
+    `Reset Password for "${username}"`,
+    'Enter a new password (minimum 6 characters).',
+    { type: 'password', placeholder: 'New password' }
+  );
   if (nextPw === null) return;
   const err = document.getElementById('pwError');
   err.classList.remove('visible');
@@ -2947,16 +2997,27 @@ function navLightbox(delta) {
 function renderLightbox() {
   const item = state.items[state.lbIndex];
   if (!item) return;
+  const isPublic = !!state.publicShareToken;
+  const fileUrl = isPublic
+    ? `/api/share/${encodeURIComponent(state.publicShareToken)}/media/${encodeURIComponent(item.id)}/file`
+    : `/api/media/${encodeURIComponent(item.id)}/file`;
+
   document.getElementById('lbTitle').textContent = item.filename;
-  document.getElementById('lbFavBtn').textContent = item.is_favorite ? 'Favorited' : 'Favorite';
+  const favBtn = document.getElementById('lbFavBtn');
+  if (favBtn) {
+    favBtn.hidden = isPublic;
+    favBtn.textContent = item.is_favorite ? 'Favorited' : 'Favorite';
+  }
+  const trashBtn = document.getElementById('lbTrashBtn');
+  if (trashBtn) trashBtn.hidden = isPublic;
   const dl = document.getElementById('lbDownloadBtn');
-  dl.href = `/api/media/${item.id}/file`;
+  dl.href = fileUrl;
   dl.download = item.filename;
 
   const wrap = document.getElementById('lbMediaWrap');
   wrap.innerHTML = item.kind === 'video'
-    ? `<video src="/api/media/${item.id}/file" controls autoplay playsinline></video>`
-    : `<img src="/api/media/${item.id}/file" alt="${escapeHtml(item.filename)}" decoding="async">`;
+    ? `<video src="${fileUrl}" controls autoplay playsinline></video>`
+    : `<img src="${fileUrl}" alt="${escapeHtml(item.filename)}" decoding="async">`;
 
   const dims = item.width && item.height ? `${item.width} × ${item.height}` : 'Unknown';
   const cam = [item.camera_make, item.camera_model].filter(Boolean).join(' ') || 'Unknown';

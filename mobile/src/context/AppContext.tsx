@@ -557,13 +557,14 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
       if (!token) {
         throw new Error('Saved session expired. Please sign in again.');
       }
+      const probe = new LuminaClient(target.serverUrl, token);
+      const freshUser = await probe.me();
       await cancelBackupCycle();
       await clearSessionCaches();
       await clearBackupDb().catch(() => {});
       await Image.clearDiskCache().catch(() => {});
       await Image.clearMemoryCache().catch(() => {});
-      const probe = new LuminaClient(target.serverUrl, token);
-      const freshUser = await probe.me();
+      setBackupSettingsState(DEFAULT_BACKUP_SETTINGS);
       await connectAndSignIn({
         serverUrl: target.serverUrl,
         token,
