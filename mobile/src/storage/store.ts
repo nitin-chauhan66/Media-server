@@ -2,6 +2,7 @@ import AsyncStorage from '@react-native-async-storage/async-storage';
 import * as SecureStore from 'expo-secure-store';
 import { Platform } from 'react-native';
 import type {
+  AccountProfile,
   Album,
   BackupSettings,
   GridDensity,
@@ -22,6 +23,7 @@ const KEYS = {
   SYNC_CURSOR: 'lumina_sync_cursor_v1',
   BACKUP_SETTINGS: 'lumina_backup_settings_v1',
   BACKUP_LEDGER: 'lumina_backup_ledger_v1',
+  ACCOUNT_PROFILES: 'lumina_account_profiles_v1',
 };
 
 const MAX_CACHED_MEDIA = 1500;
@@ -212,5 +214,68 @@ export async function clearSessionCaches(): Promise<void> {
     AsyncStorage.removeItem(KEYS.MEDIA_CACHE),
     AsyncStorage.removeItem(KEYS.MEDIA_CACHE_TRUNCATED),
     AsyncStorage.removeItem(KEYS.ALBUMS_CACHE),
+    AsyncStorage.removeItem(KEYS.BACKUP_SETTINGS),
+    AsyncStorage.removeItem(KEYS.BACKUP_LEDGER),
   ]);
+}
+
+function profileTokenKey(profileId: string): string {
+  const clean = profileId.replace(/[^a-zA-Z0-9._-]/g, '_');
+  return `lumina_profile_token_${clean}`;
+}
+
+export async function getSavedAccounts(): Promise<AccountProfile[]> {
+  const raw = await AsyncStorage.getItem(KEYS.ACCOUNT_PROFILES);
+  if (!raw) return [];
+  try {
+    return JSON.parse(raw) as AccountProfile[];
+  } catch {
+    return [];
+  }
+}
+
+export async function saveAccountProfile(profile: AccountProfile, token: string): Promise<AccountProfile[]> {
+  const existing = await getSavedAccounts();
+  const next = [profile, ...existing.filter((p) => p.id !== profile.id)];
+  await AsyncStorage.setItem(KEYS.ACCOUNT_PROFILES, JSON.stringify(next));
+  const key = profileTokenKey(profile.id);
+  if (Platform.OS === 'web') {
+    await AsyncStorage.setItem(key, token);
+  } else {
+    try {
+      await SecureStore.setItemAsync(key, token);
+    } catch {
+      // Ignore SecureStore failures
+    }
+  }
+  return next;
+}
+
+export async function getProfileToken(profileId: string): Promise<string | null> {
+  const key = profileTokenKey(profileId);
+  if (Platform.OS === 'web') {
+    return AsyncStorage.getItem(key);
+  }
+  try {
+    return await SecureStore.getItemAsync(key);
+  } catch {
+    return null;
+  }
+}
+
+export async function removeAccountProfile(profileId: string): Promise<AccountProfile[]> {
+  const existing = await getSavedAccounts();
+  const next = existing.filter((p) => p.id !== profileId);
+  await AsyncStorage.setItem(KEYS.ACCOUNT_PROFILES, JSON.stringify(next));
+  const key = profileTokenKey(profileId);
+  if (Platform.OS === 'web') {
+    await AsyncStorage.removeItem(key);
+  } else {
+    try {
+      await SecureStore.deleteItemAsync(key);
+    } catch {
+      // Ignore SecureStore failures
+    }
+  }
+  return next;
 }

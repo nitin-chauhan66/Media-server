@@ -37,6 +37,8 @@ export interface Album {
   cover_media_id: string | null;
   item_count: number;
   created_at: string;
+  is_shared?: boolean;
+  owner_username?: string;
 }
 
 export interface UserInfo {
@@ -45,6 +47,36 @@ export interface UserInfo {
   display_name: string | null;
   is_admin: boolean;
   created_at: string;
+  quota_bytes?: number | null;
+}
+
+export interface InviteInfo {
+  id: string;
+  is_admin: boolean;
+  quota_bytes?: number | null;
+  expires_at: string;
+  created_at: string;
+}
+
+export interface AlbumShareInfo {
+  user_id: string;
+  username: string;
+  display_name: string | null;
+  role: string;
+  created_at: string;
+}
+
+export interface ShareLinkInfo {
+  id: string;
+  token: string;
+  expires_at: string | null;
+  created_at: string;
+}
+
+export interface AccountProfile {
+  id: string;
+  serverUrl: string;
+  user: UserInfo;
 }
 
 export interface AuthStatusResponse {

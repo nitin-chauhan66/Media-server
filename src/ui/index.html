@@ -1160,6 +1160,10 @@ try {
     <p class="auth-subtitle" id="authSubtitle">Use your Lumina Photos account to access your library.</p>
     <div class="auth-error" id="authError" role="alert"></div>
     <form id="authForm" onsubmit="submitAuth(event)">
+      <div class="m3-field" id="inviteTokenField" style="display:none;">
+        <label for="authInviteToken">Invite code</label>
+        <input class="m3-input" id="authInviteToken" name="invite_token" type="text" autocomplete="off" placeholder="Paste invite token">
+      </div>
       <div class="m3-field" id="displayNameField" style="display:none;">
         <label for="authDisplayName">Display name</label>
         <input class="m3-input" id="authDisplayName" name="display_name" type="text" autocomplete="name" enterkeyhint="next" placeholder="e.g. Alex">
@@ -1208,6 +1212,7 @@ try {
         <div id="authPasswordError" class="error-msg">Error: Password must be at least 6 characters.</div>
       </div>
       <button type="submit" class="btn btn-filled" id="authSubmitBtn" style="width:100%;min-block-size:48px;margin-top:8px;">Sign in</button>
+      <button type="button" class="btn" id="authInviteToggle" onclick="toggleInviteRegister()" style="width:100%;margin-top:8px;display:none;">Have an invite code? Create account</button>
     </form>
   </div>
 </div>
@@ -1521,15 +1526,52 @@ try {
         <input class="m3-input" id="addUsername" name="new_username" type="text" autocomplete="off" spellcheck="false" minlength="3" required placeholder="username">
       </div>
       <div class="m3-field">
+        <label for="addUserDisplayName">Display name (optional)</label>
+        <input class="m3-input" id="addUserDisplayName" name="new_user_display_name" type="text" autocomplete="off" placeholder="e.g. Alex">
+      </div>
+      <div class="m3-field">
         <label for="addUserPass">Password</label>
         <input class="m3-input" id="addUserPass" name="new_user_password" type="password" autocomplete="new-password" minlength="6" required placeholder="min 6 chars">
       </div>
+      <div class="m3-field">
+        <label for="addUserQuotaGb">Storage quota (GB, optional)</label>
+        <input class="m3-input" id="addUserQuotaGb" name="new_user_quota_gb" type="number" min="0" step="0.5" placeholder="Unlimited">
+      </div>
+      <label style="display:flex;align-items:center;gap:8px;font-size:13px;margin-bottom:12px;cursor:pointer;">
+        <input id="addUserIsAdmin" type="checkbox">
+        <span>Administrator</span>
+      </label>
       <button type="submit" class="btn btn-tonal" style="width:100%;">Create user</button>
     </form>
+    <h3 style="font-size:14px;font-weight:500;margin:16px 0 8px;">Invite Links</h3>
+    <div id="adminInvitesList" style="display:flex;flex-direction:column;gap:6px;margin-bottom:10px;font-size:13px;"></div>
+    <button type="button" class="btn btn-tonal" style="width:100%;" onclick="createInviteLink()">Generate invite link (72h)</button>
   </div>
 
   <div class="modal-actions">
     <button type="button" class="btn" autofocus onclick="document.getElementById('accountModal').close('close')">Close</button>
+  </div>
+</dialog>
+
+<!-- Album Share Dialog -->
+<dialog id="albumShareModal" closedby="any" aria-labelledby="albumShareTitle">
+  <h1 id="albumShareTitle" class="dialog-title">Share Album</h1>
+  <p class="dialog-desc" id="albumShareDesc">Share this album with other users or create a public read-only link.</p>
+  <div class="auth-error" id="shareError" role="alert"></div>
+
+  <h2 style="font-size:14px;font-weight:500;margin-bottom:8px;">Shared with users</h2>
+  <div id="albumSharesList" style="display:flex;flex-direction:column;gap:6px;margin-bottom:12px;font-size:13px;"></div>
+  <form onsubmit="submitAddAlbumShare(event)" style="display:flex;gap:8px;margin-bottom:18px;">
+    <input class="m3-input" id="shareUsernameInput" type="text" placeholder="Username" required style="flex:1;">
+    <button type="submit" class="btn btn-tonal">Share</button>
+  </form>
+
+  <h2 style="font-size:14px;font-weight:500;margin-bottom:8px;">Public read-only links</h2>
+  <div id="albumShareLinksList" style="display:flex;flex-direction:column;gap:6px;margin-bottom:12px;font-size:13px;"></div>
+  <button type="button" class="btn btn-filled" style="width:100%;" onclick="createAlbumShareLink()">Create public link</button>
+
+  <div class="modal-actions">
+    <button type="button" class="btn" autofocus onclick="document.getElementById('albumShareModal').close('close')">Close</button>
   </div>
 </dialog>
 
@@ -1550,6 +1592,8 @@ try {
 let state = {
   user: null,
   needsSetup: false,
+  registerMode: false,
+  publicShareToken: null,
   view: 'photos',
   albumId: null,
   albumName: null,
@@ -1912,13 +1956,22 @@ function setupFormValidationAria() {
 
 /* Auth Flow */
 async function checkAuthAndBoot() {
+  const urlParams = new URLSearchParams(window.location.search);
+  const shareToken = urlParams.get('share');
+  if (shareToken) {
+    state.publicShareToken = shareToken;
+    await bootPublicShare(shareToken);
+    return;
+  }
+
   const res = await fetch('/api/auth/status');
   const data = await res.json();
   state.needsSetup = !!data.needs_setup;
   state.user = data.user || null;
 
   if (!data.authenticated) {
-    showAuthView(data.needs_setup);
+    const inviteToken = urlParams.get('invite');
+    showAuthView(data.needs_setup, inviteToken);
     return;
   }
   hideAuthView();
@@ -1926,18 +1979,88 @@ async function checkAuthAndBoot() {
   await Promise.all([loadSpecs(), loadView()]);
 }
 
-function showAuthView(needsSetup) {
+async function bootPublicShare(token) {
+  hideAuthView();
+  document.querySelector('.sidebar').style.display = 'none';
+  document.querySelector('.mobile-nav').style.display = 'none';
+  document.getElementById('uploadBtn').style.display = 'none';
+  document.getElementById('scanBtn').style.display = 'none';
+  document.getElementById('avatarBtn').style.display = 'none';
+  document.getElementById('searchInput').style.display = 'none';
+
+  const titleEl = document.getElementById('viewTitle');
+  const contentEl = document.getElementById('contentArea');
+  const res = await fetch(`/api/share/${encodeURIComponent(token)}`);
+  if (!res.ok) {
+    titleEl.textContent = 'Shared Album';
+    contentEl.innerHTML = '<div class="empty-state"><h2>Link expired or invalid</h2><p>This shared album is no longer available.</p></div>';
+    return;
+  }
+  const data = await res.json();
+  const album = data.album;
+  state.items = data.items || [];
+  state.total = state.items.length;
+  titleEl.textContent = `${album.name}${album.owner_username ? ` · by @${album.owner_username}` : ''}`;
+
+  if (!state.items.length) {
+    contentEl.innerHTML = '<div class="empty-state"><h2>Empty album</h2><p>No items in this shared album.</p></div>';
+    return;
+  }
+
+  let html = '<div class="masonry-row">';
+  state.items.forEach((item, index) => {
+    const ratio = (item.width && item.height) ? Math.max(0.55, Math.min(2.2, item.width / item.height)) : 1.2;
+    const thumbUrl = `/api/share/${encodeURIComponent(token)}/media/${encodeURIComponent(item.id)}/thumb`;
+    const fileUrl = `/api/share/${encodeURIComponent(token)}/media/${encodeURIComponent(item.id)}/file`;
+    html += `
+      <a class="media-card" style="--ratio:${ratio.toFixed(3)};display:block;" href="${fileUrl}" target="_blank" rel="noopener">
+        ${item.has_thumb ? `<img src="${thumbUrl}" loading="lazy" alt="${escapeHtml(item.filename)}">` : `<div class="video-placeholder"><span>${escapeHtml(item.filename)}</span></div>`}
+      </a>`;
+  });
+  html += '</div>';
+  contentEl.innerHTML = html;
+}
+
+function showAuthView(needsSetup, inviteToken = null) {
+  state.registerMode = !needsSetup && !!inviteToken;
   document.getElementById('appShell').classList.remove('active');
   document.getElementById('authShell').classList.add('active');
   document.getElementById('authError').classList.remove('visible');
-  document.getElementById('authTitle').textContent = needsSetup ? 'Create admin account' : 'Sign in';
-  document.getElementById('authSubtitle').textContent = needsSetup
-    ? 'Set up the first administrator account for your Lumina Photos server.'
-    : 'Enter your username and password to view your media library.';
-  document.getElementById('displayNameField').style.display = needsSetup ? 'block' : 'none';
-  document.getElementById('authPassword').autocomplete = needsSetup ? 'new-password' : 'current-password';
-  document.getElementById('authSubmitBtn').textContent = needsSetup ? 'Create account' : 'Sign in';
+  if (inviteToken) {
+    document.getElementById('authInviteToken').value = inviteToken;
+  }
+  syncAuthModeUI();
   document.getElementById('authTitle').focus();
+}
+
+function toggleInviteRegister() {
+  state.registerMode = !state.registerMode;
+  document.getElementById('authError').classList.remove('visible');
+  syncAuthModeUI();
+}
+
+function syncAuthModeUI() {
+  const isSetup = state.needsSetup;
+  const isReg = !isSetup && state.registerMode;
+  document.getElementById('authTitle').textContent = isSetup
+    ? 'Create admin account'
+    : isReg
+      ? 'Create invited account'
+      : 'Sign in';
+  document.getElementById('authSubtitle').textContent = isSetup
+    ? 'Set up the first administrator account for your Lumina Photos server.'
+    : isReg
+      ? 'Enter your invite code and choose a username and password.'
+      : 'Enter your username and password to view your media library.';
+  document.getElementById('inviteTokenField').style.display = isReg ? 'block' : 'none';
+  document.getElementById('displayNameField').style.display = (isSetup || isReg) ? 'block' : 'none';
+  document.getElementById('authPassword').autocomplete = (isSetup || isReg) ? 'new-password' : 'current-password';
+  document.getElementById('authSubmitBtn').textContent = (isSetup || isReg) ? 'Create account' : 'Sign in';
+  const toggleBtn = document.getElementById('authInviteToggle');
+  if (toggleBtn) {
+    toggleBtn.style.display = isSetup ? 'none' : 'inline-flex';
+    toggleBtn.textContent = isReg ? 'Already have an account? Sign in' : 'Have an invite code? Create account';
+  }
 }
 
 function hideAuthView() {
@@ -1960,9 +2083,18 @@ async function submitAuth(e) {
   const username = document.getElementById('authUsername').value.trim();
   const password = document.getElementById('authPassword').value;
   const display_name = document.getElementById('authDisplayName').value.trim();
+  const invite_token = document.getElementById('authInviteToken').value.trim();
 
-  const endpoint = state.needsSetup ? '/api/auth/setup' : '/api/auth/login';
-  const payload = state.needsSetup ? { username, password, display_name: display_name || null } : { username, password };
+  const endpoint = state.needsSetup
+    ? '/api/auth/setup'
+    : state.registerMode
+      ? '/api/auth/register'
+      : '/api/auth/login';
+  const payload = state.needsSetup
+    ? { username, password, display_name: display_name || null }
+    : state.registerMode
+      ? { token: invite_token, username, password, display_name: display_name || null }
+      : { username, password };
 
   const res = await fetch(endpoint, {
     method: 'POST',
@@ -2074,8 +2206,13 @@ async function loadSpecs() {
     const d = data.device;
     const l = data.library;
     const usedGb = (l.total_size_bytes / 1073741824).toFixed(2);
-    const pct = d.disk_total_gb > 0 ? Math.min(100, ((d.disk_total_gb - d.disk_available_gb) / d.disk_total_gb) * 100) : 0;
-    const text = `${usedGb} GB used · ${d.disk_available_gb} GB free`;
+    const quotaBytes = state.user && state.user.quota_bytes ? state.user.quota_bytes : null;
+    const pct = quotaBytes
+      ? Math.min(100, (l.total_size_bytes / quotaBytes) * 100)
+      : (d.disk_total_gb > 0 ? Math.min(100, ((d.disk_total_gb - d.disk_available_gb) / d.disk_total_gb) * 100) : 0);
+    const text = quotaBytes
+      ? `${usedGb} GB / ${(quotaBytes / 1073741824).toFixed(2)} GB quota`
+      : `${usedGb} GB used · ${d.disk_available_gb} GB free`;
     const summary = `${escapeHtml(d.arch)} · ${d.cpu_cores} cores · ${d.total_ram_mb} MiB<br>Workers: ${d.tuning.async_workers} · Thumb jobs: ${d.tuning.thumb_concurrency}`;
     for (const prefix of ['', 'drawer']) {
       const fillEl = document.getElementById(prefix ? 'drawerStorageBarFill' : 'storageBarFill');
@@ -2153,10 +2290,15 @@ async function loadView(append = false) {
     titleEl.textContent = state.albumName || 'Album';
     params.set('album_id', state.albumId);
     if (!append) {
+      const curAlbum = (state.albums || []).find(a => a.id === state.albumId);
+      const isShared = !!(curAlbum && curAlbum.is_shared);
       actionsEl.innerHTML = `
-        <div style="display:flex;gap:8px;flex-wrap:wrap;">
+        <div style="display:flex;gap:8px;flex-wrap:wrap;align-items:center;">
           <button type="button" class="btn" onclick="setView('albums')">All albums</button>
-          <button type="button" class="btn" onclick="deleteCurrentAlbum()">Delete album</button>
+          ${isShared
+            ? `<span style="font-size:12px;opacity:0.75;">Shared by @${escapeHtml(curAlbum.owner_username || 'user')} (read-only)</span>`
+            : `<button type="button" class="btn btn-tonal" onclick="openAlbumShareModal()">Share</button>
+               <button type="button" class="btn" onclick="deleteCurrentAlbum()">Delete album</button>`}
         </div>`;
     }
   }
@@ -2258,7 +2400,7 @@ function renderAlbums(container) {
         <div class="album-cover">${cover}</div>
         <div class="album-meta">
           <h3>${escapeHtml(a.name)}</h3>
-          <p>${a.item_count} items</p>
+          <p>${a.item_count} items${a.is_shared ? ` · Shared by @${escapeHtml(a.owner_username || 'user')}` : ''}</p>
         </div>
       </div>`;
   }
@@ -2445,12 +2587,155 @@ async function loadAdminUsers() {
     const res = await apiFetch('/api/auth/users');
     if (!res.ok) return;
     const users = await res.json();
-    container.innerHTML = users.map(u => `
-      <div style="display:flex;justify-content:space-between;align-items:center;padding:6px 10px;border-radius:10px;background:var(--md-sys-color-surface);">
-        <span><strong>${escapeHtml(u.username)}</strong>${u.display_name ? ` (${escapeHtml(u.display_name)})` : ''}</span>
-        <span style="opacity:0.75;">${u.is_admin ? 'Admin' : 'Member'}</span>
+    container.innerHTML = users.map(u => {
+      const isSelf = u.id === state.user.id;
+      const safeId = escapeHtml(u.id);
+      const safeName = escapeHtml(u.username);
+      const quotaText = u.quota_bytes ? ` · ${(u.quota_bytes / 1073741824).toFixed(1)} GB quota` : '';
+      const actions = isSelf
+        ? `<div style="display:flex;gap:6px;align-items:center;">
+            <button type="button" class="btn" style="padding:4px 8px;min-block-size:28px;font-size:12px;" onclick="setUserQuota('${safeId}', '${safeName}')">Quota</button>
+            <span style="opacity:0.65;font-size:12px;">You</span>
+          </div>`
+        : `<div style="display:flex;gap:6px;align-items:center;flex-wrap:wrap;">
+            <button type="button" class="btn" style="padding:4px 8px;min-block-size:28px;font-size:12px;" onclick="setUserQuota('${safeId}', '${safeName}')">Quota</button>
+            <button type="button" class="btn" style="padding:4px 8px;min-block-size:28px;font-size:12px;" onclick="toggleUserRole('${safeId}', ${!u.is_admin})">${u.is_admin ? 'Make Member' : 'Make Admin'}</button>
+            <button type="button" class="btn" style="padding:4px 8px;min-block-size:28px;font-size:12px;" onclick="resetUserPassword('${safeId}', '${safeName}')">Reset PW</button>
+            <button type="button" class="btn" style="padding:4px 8px;min-block-size:28px;font-size:12px;color:var(--md-sys-color-error);" onclick="deleteUserAccount('${safeId}', '${safeName}')">Delete</button>
+          </div>`;
+      return `
+      <div style="display:flex;justify-content:space-between;align-items:center;gap:8px;padding:8px 10px;border-radius:10px;background:var(--md-sys-color-surface);">
+        <div style="min-width:0;">
+          <div><strong>${safeName}</strong>${u.display_name ? ` (${escapeHtml(u.display_name)})` : ''}</div>
+          <div style="opacity:0.75;font-size:12px;">${u.is_admin ? 'Admin' : 'Member'}${quotaText}</div>
+        </div>
+        ${actions}
+      </div>`;
+    }).join('');
+  } catch (_) {}
+}
+
+async function setUserQuota(userId, username) {
+  const input = window.prompt(`Enter storage quota in GB for "${username}" (0 or empty = Unlimited):`);
+  if (input === null) return;
+  const gb = parseFloat(input.trim() || '0');
+  if (Number.isNaN(gb) || gb < 0) return;
+  const quota_bytes = gb > 0 ? Math.round(gb * 1073741824) : 0;
+  const res = await apiFetch(`/api/auth/users/${encodeURIComponent(userId)}`, {
+    method: 'PATCH',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({ quota_bytes })
+  });
+  if (res.ok) {
+    loadAdminUsers();
+    if (userId === state.user.id) {
+      state.user.quota_bytes = quota_bytes > 0 ? quota_bytes : null;
+      loadSpecs();
+    }
+    showSnackbar(`Updated quota for "${username}"`);
+  }
+}
+
+async function loadAdminInvites() {
+  const container = document.getElementById('adminInvitesList');
+  if (!container || !state.user || !state.user.is_admin) return;
+  try {
+    const res = await apiFetch('/api/auth/invites');
+    if (!res.ok) return;
+    const invites = await res.json();
+    if (!invites.length) {
+      container.innerHTML = '<div style="opacity:0.7;">No active invite links.</div>';
+      return;
+    }
+    container.innerHTML = invites.map(inv => `
+      <div style="display:flex;justify-content:space-between;align-items:center;gap:8px;padding:6px 10px;border-radius:10px;background:var(--md-sys-color-surface);">
+        <span>Expires ${escapeHtml(inv.expires_at.slice(0, 16).replace('T', ' '))}</span>
+        <button type="button" class="btn" style="padding:4px 8px;min-block-size:28px;font-size:12px;color:var(--md-sys-color-error);" onclick="revokeInvite('${escapeHtml(inv.id)}')">Revoke</button>
       </div>`).join('');
   } catch (_) {}
+}
+
+async function createInviteLink() {
+  const res = await apiFetch('/api/auth/invites', {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({ expires_hours: 72 })
+  });
+  if (!res.ok) return;
+  const data = await res.json();
+  const url = `${window.location.origin}/?invite=${encodeURIComponent(data.token)}`;
+  try { await navigator.clipboard.writeText(url); } catch (_) {}
+  loadAdminInvites();
+  window.prompt('Invite link created (copied to clipboard):', url);
+}
+
+async function revokeInvite(inviteId) {
+  await apiFetch(`/api/auth/invites/${encodeURIComponent(inviteId)}`, { method: 'DELETE' });
+  loadAdminInvites();
+}
+
+async function toggleUserRole(userId, nextIsAdmin) {
+  const err = document.getElementById('pwError');
+  err.classList.remove('visible');
+  const res = await apiFetch(`/api/auth/users/${encodeURIComponent(userId)}`, {
+    method: 'PATCH',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({ is_admin: nextIsAdmin })
+  });
+  const data = await res.json();
+  if (!res.ok) {
+    err.textContent = data.error || 'Failed to update user role';
+    err.classList.add('visible');
+    return;
+  }
+  loadAdminUsers();
+  showSnackbar(`Updated role for "${data.username}"`);
+}
+
+async function resetUserPassword(userId, username) {
+  const nextPw = window.prompt(`Enter new password for "${username}" (min 6 characters):`);
+  if (nextPw === null) return;
+  const err = document.getElementById('pwError');
+  err.classList.remove('visible');
+  if (nextPw.length < 6) {
+    err.textContent = 'Password must be at least 6 characters';
+    err.classList.add('visible');
+    return;
+  }
+  const res = await apiFetch(`/api/auth/users/${encodeURIComponent(userId)}`, {
+    method: 'PATCH',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({ password: nextPw })
+  });
+  const data = await res.json();
+  if (!res.ok) {
+    err.textContent = data.error || 'Failed to reset password';
+    err.classList.add('visible');
+    return;
+  }
+  showSnackbar(`Password reset for "${username}"`);
+}
+
+async function deleteUserAccount(userId, username) {
+  const ok = await confirmAction(
+    `Delete user "${username}"?`,
+    'This permanently deletes their account, albums, and all uploaded media.',
+    'Delete user'
+  );
+  if (!ok) return;
+  const err = document.getElementById('pwError');
+  err.classList.remove('visible');
+  const res = await apiFetch(`/api/auth/users/${encodeURIComponent(userId)}`, {
+    method: 'DELETE'
+  });
+  const data = await res.json();
+  if (!res.ok) {
+    err.textContent = data.error || 'Failed to delete user';
+    err.classList.add('visible');
+    return;
+  }
+  loadAdminUsers();
+  showSnackbar(`Deleted user "${username}"`);
 }
 
 function openAccountModal() {
@@ -2461,7 +2746,10 @@ function openAccountModal() {
   document.getElementById('newPassword').value = '';
   const isAdmin = !!(state.user && state.user.is_admin);
   document.getElementById('adminUsersSection').style.display = isAdmin ? 'block' : 'none';
-  if (isAdmin) loadAdminUsers();
+  if (isAdmin) {
+    loadAdminUsers();
+    loadAdminInvites();
+  }
   syncThemeSegmented();
   document.getElementById('accountModal').showModal();
 }
@@ -2492,11 +2780,21 @@ async function submitCreateUser(e) {
   const err = document.getElementById('pwError');
   err.classList.remove('visible');
   const username = document.getElementById('addUsername').value.trim();
+  const display_name = document.getElementById('addUserDisplayName').value.trim();
   const password = document.getElementById('addUserPass').value;
+  const is_admin = document.getElementById('addUserIsAdmin').checked;
+  const quotaGb = parseFloat(document.getElementById('addUserQuotaGb').value || '0');
+  const quota_bytes = (!Number.isNaN(quotaGb) && quotaGb > 0) ? Math.round(quotaGb * 1073741824) : null;
   const res = await apiFetch('/api/auth/users', {
     method: 'POST',
     headers: { 'Content-Type': 'application/json' },
-    body: JSON.stringify({ username, password })
+    body: JSON.stringify({
+      username,
+      password,
+      display_name: display_name || null,
+      is_admin,
+      quota_bytes
+    })
   });
   const data = await res.json();
   if (!res.ok) {
@@ -2505,9 +2803,105 @@ async function submitCreateUser(e) {
     return;
   }
   document.getElementById('addUsername').value = '';
+  document.getElementById('addUserDisplayName').value = '';
   document.getElementById('addUserPass').value = '';
+  document.getElementById('addUserQuotaGb').value = '';
+  document.getElementById('addUserIsAdmin').checked = false;
   loadAdminUsers();
   showSnackbar(`User "${data.username}" created`);
+}
+
+async function openAlbumShareModal() {
+  if (!state.albumId) return;
+  document.getElementById('shareError').classList.remove('visible');
+  document.getElementById('shareUsernameInput').value = '';
+  await loadAlbumSharesAndLinks();
+  document.getElementById('albumShareModal').showModal();
+}
+
+async function loadAlbumSharesAndLinks() {
+  if (!state.albumId) return;
+  const sharesEl = document.getElementById('albumSharesList');
+  const linksEl = document.getElementById('albumShareLinksList');
+  const [sRes, lRes] = await Promise.all([
+    apiFetch(`/api/albums/${encodeURIComponent(state.albumId)}/shares`),
+    apiFetch(`/api/albums/${encodeURIComponent(state.albumId)}/share-links`)
+  ]);
+  if (sRes.ok) {
+    const shares = await sRes.json();
+    sharesEl.innerHTML = shares.length
+      ? shares.map(s => `
+        <div style="display:flex;justify-content:space-between;align-items:center;padding:6px 10px;border-radius:10px;background:var(--md-sys-color-surface);">
+          <span><strong>@${escapeHtml(s.username)}</strong> (${escapeHtml(s.role)})</span>
+          <button type="button" class="btn" style="padding:4px 8px;min-block-size:28px;font-size:12px;color:var(--md-sys-color-error);" onclick="removeAlbumShare('${escapeHtml(s.user_id)}')">Remove</button>
+        </div>`).join('')
+      : '<div style="opacity:0.7;">Not shared with any users yet.</div>';
+  }
+  if (lRes.ok) {
+    const links = await lRes.json();
+    linksEl.innerHTML = links.length
+      ? links.map(l => {
+          const url = `${window.location.origin}/?share=${encodeURIComponent(l.token)}`;
+          return `
+            <div style="display:flex;justify-content:space-between;align-items:center;gap:8px;padding:6px 10px;border-radius:10px;background:var(--md-sys-color-surface);">
+              <span style="overflow:hidden;text-overflow:ellipsis;white-space:nowrap;">${escapeHtml(url)}</span>
+              <div style="display:flex;gap:6px;">
+                <button type="button" class="btn" style="padding:4px 8px;min-block-size:28px;font-size:12px;" onclick="navigator.clipboard && navigator.clipboard.writeText('${escapeHtml(url)}');showSnackbar('Link copied')">Copy</button>
+                <button type="button" class="btn" style="padding:4px 8px;min-block-size:28px;font-size:12px;color:var(--md-sys-color-error);" onclick="deleteAlbumShareLink('${escapeHtml(l.id)}')">Revoke</button>
+              </div>
+            </div>`;
+        }).join('')
+      : '<div style="opacity:0.7;">No active public links.</div>';
+  }
+}
+
+async function submitAddAlbumShare(e) {
+  e.preventDefault();
+  if (!state.albumId) return;
+  const err = document.getElementById('shareError');
+  err.classList.remove('visible');
+  const username = document.getElementById('shareUsernameInput').value.trim();
+  const res = await apiFetch(`/api/albums/${encodeURIComponent(state.albumId)}/shares`, {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({ username })
+  });
+  const data = await res.json();
+  if (!res.ok) {
+    err.textContent = data.error || 'Failed to share album';
+    err.classList.add('visible');
+    return;
+  }
+  document.getElementById('shareUsernameInput').value = '';
+  loadAlbumSharesAndLinks();
+}
+
+async function removeAlbumShare(userId) {
+  if (!state.albumId) return;
+  await apiFetch(`/api/albums/${encodeURIComponent(state.albumId)}/shares/${encodeURIComponent(userId)}`, { method: 'DELETE' });
+  loadAlbumSharesAndLinks();
+}
+
+async function createAlbumShareLink() {
+  if (!state.albumId) return;
+  const res = await apiFetch(`/api/albums/${encodeURIComponent(state.albumId)}/share-links`, {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({})
+  });
+  if (res.ok) {
+    const link = await res.json();
+    const url = `${window.location.origin}/?share=${encodeURIComponent(link.token)}`;
+    try { await navigator.clipboard.writeText(url); } catch (_) {}
+    loadAlbumSharesAndLinks();
+    showSnackbar('Public link created & copied');
+  }
+}
+
+async function deleteAlbumShareLink(linkId) {
+  if (!state.albumId) return;
+  await apiFetch(`/api/albums/${encodeURIComponent(state.albumId)}/share-links/${encodeURIComponent(linkId)}`, { method: 'DELETE' });
+  loadAlbumSharesAndLinks();
 }
 
 /* Native Lightbox with View Transitions */

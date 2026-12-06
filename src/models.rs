@@ -65,6 +65,10 @@ pub struct Album {
     pub cover_media_id: Option<String>,
     pub item_count: i64,
     pub created_at: String,
+    #[serde(default)]
+    pub is_shared: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub owner_username: Option<String>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -174,6 +178,8 @@ pub struct UserInfo {
     pub display_name: Option<String>,
     pub is_admin: bool,
     pub created_at: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub quota_bytes: Option<i64>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -195,10 +201,72 @@ pub struct CreateUserRequest {
     pub password: String,
     pub display_name: Option<String>,
     pub is_admin: Option<bool>,
+    pub quota_bytes: Option<i64>,
 }
 
 #[derive(Debug, Deserialize)]
 pub struct ChangePasswordRequest {
     pub current_password: String,
     pub new_password: String,
+}
+
+#[derive(Debug, Deserialize)]
+pub struct UpdateUserRequest {
+    pub display_name: Option<String>,
+    pub is_admin: Option<bool>,
+    pub password: Option<String>,
+    pub quota_bytes: Option<i64>,
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct InviteInfo {
+    pub id: String,
+    pub is_admin: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub quota_bytes: Option<i64>,
+    pub expires_at: String,
+    pub created_at: String,
+}
+
+#[derive(Debug, Deserialize)]
+pub struct CreateInviteRequest {
+    pub is_admin: Option<bool>,
+    pub quota_bytes: Option<i64>,
+    pub expires_hours: Option<i64>,
+}
+
+#[derive(Debug, Deserialize)]
+pub struct RegisterRequest {
+    pub token: String,
+    pub username: String,
+    pub password: String,
+    pub display_name: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct AlbumShareInfo {
+    pub user_id: String,
+    pub username: String,
+    pub display_name: Option<String>,
+    pub role: String,
+    pub created_at: String,
+}
+
+#[derive(Debug, Deserialize)]
+pub struct ShareAlbumRequest {
+    pub username: String,
+    pub role: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct ShareLinkInfo {
+    pub id: String,
+    pub token: String,
+    pub expires_at: Option<String>,
+    pub created_at: String,
+}
+
+#[derive(Debug, Deserialize)]
+pub struct CreateShareLinkRequest {
+    pub expires_hours: Option<i64>,
 }
