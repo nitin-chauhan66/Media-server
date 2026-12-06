@@ -333,7 +333,8 @@ fn render_pinwheel_png(size: u32) -> Vec<u8> {
     let cy = s * 0.5;
     let r = s * 0.19;
 
-    let petals: [(f32, f32, [u8; 4], fn(f32, f32) -> bool); 4] = [
+    type PetalSpec = (f32, f32, [u8; 4], fn(f32, f32) -> bool);
+    let petals: [PetalSpec; 4] = [
         (cx, cy - r, [234, 67, 53, 255], |dx, _dy| dx >= 0.0),
         (cx + r, cy, [251, 188, 4, 255], |_dx, dy| dy >= 0.0),
         (cx, cy + r, [52, 168, 83, 255], |dx, _dy| dx <= 0.0),
@@ -711,20 +712,23 @@ async fn update_user(
         }
     }
 
+    enum AdminOp<T> {
+        Ok(T),
+        NotFound,
+        BadRequest(&'static str),
+    }
+
     let db = state.db.clone();
     let mem_kib = state.argon2_memory_kib;
     let target_id = id.clone();
     let revoke_sessions = req.password.is_some() || req.is_admin.is_some();
 
-    let res = tokio::task::spawn_blocking(move || -> anyhow::Result<Result<Option<_>, (StatusCode, &'static str)>> {
+    let res = tokio::task::spawn_blocking(move || -> anyhow::Result<AdminOp<crate::models::UserInfo>> {
         let Some((target, _)) = db.get_user_with_hash_by_id(&target_id)? else {
-            return Ok(Ok(None));
+            return Ok(AdminOp::NotFound);
         };
         if req.is_admin == Some(false) && target.is_admin && db.admin_count()? <= 1 {
-            return Ok(Err((
-                StatusCode::BAD_REQUEST,
-                "Cannot demote the last admin",
-            )));
+            return Ok(AdminOp::BadRequest("Cannot demote the last admin"));
         }
         let new_hash = match req.password {
             Some(ref pw) => Some(hash_password_with_memory(pw, mem_kib)?),
@@ -739,24 +743,30 @@ async fn update_user(
         let quota_opt = req
             .quota_bytes
             .map(|q| if q > 0 { Some(q) } else { None });
-        let updated = db.update_user_by_admin(
+        let Some(updated) = db.update_user_by_admin(
             &target_id,
             dn_opt,
             req.is_admin,
             new_hash.as_deref(),
             quota_opt,
-        )?;
-        if updated.is_some() && revoke_sessions {
+        )? else {
+            return Ok(AdminOp::NotFound);
+        };
+        if revoke_sessions {
             db.delete_sessions_for_user(&target_id)?;
         }
-        Ok(Ok(updated))
+        Ok(AdminOp::Ok(updated))
     })
     .await??;
 
     match res {
-        Err((code, msg)) => Ok((code, Json(json!({ "error": msg }))).into_response()),
-        Ok(None) => Ok((StatusCode::NOT_FOUND, Json(json!({ "error": "User not found" }))).into_response()),
-        Ok(Some(u)) => Ok(Json(u).into_response()),
+        AdminOp::BadRequest(msg) => {
+            Ok((StatusCode::BAD_REQUEST, Json(json!({ "error": msg }))).into_response())
+        }
+        AdminOp::NotFound => {
+            Ok((StatusCode::NOT_FOUND, Json(json!({ "error": "User not found" }))).into_response())
+        }
+        AdminOp::Ok(u) => Ok(Json(u).into_response()),
     }
 }
 
@@ -780,26 +790,36 @@ async fn delete_user(
             .into_response());
     }
 
+    enum DeleteOp {
+        Ok(Vec<String>),
+        NotFound,
+        BadRequest(&'static str),
+    }
+
     let db = state.db.clone();
     let target_id = id.clone();
-    let res = tokio::task::spawn_blocking(move || -> anyhow::Result<Result<Option<Vec<String>>, (StatusCode, &'static str)>> {
+    let res = tokio::task::spawn_blocking(move || -> anyhow::Result<DeleteOp> {
         let Some((target, _)) = db.get_user_with_hash_by_id(&target_id)? else {
-            return Ok(Ok(None));
+            return Ok(DeleteOp::NotFound);
         };
         if target.is_admin && db.admin_count()? <= 1 {
-            return Ok(Err((
-                StatusCode::BAD_REQUEST,
-                "Cannot delete the last admin",
-            )));
+            return Ok(DeleteOp::BadRequest("Cannot delete the last admin"));
         }
-        Ok(Ok(db.delete_user_and_data(&target_id)?))
+        match db.delete_user_and_data(&target_id)? {
+            Some(list) => Ok(DeleteOp::Ok(list)),
+            None => Ok(DeleteOp::NotFound),
+        }
     })
     .await??;
 
     let sha256s = match res {
-        Err((code, msg)) => return Ok((code, Json(json!({ "error": msg }))).into_response()),
-        Ok(None) => return Ok((StatusCode::NOT_FOUND, Json(json!({ "error": "User not found" }))).into_response()),
-        Ok(Some(list)) => list,
+        DeleteOp::BadRequest(msg) => {
+            return Ok((StatusCode::BAD_REQUEST, Json(json!({ "error": msg }))).into_response())
+        }
+        DeleteOp::NotFound => {
+            return Ok((StatusCode::NOT_FOUND, Json(json!({ "error": "User not found" }))).into_response())
+        }
+        DeleteOp::Ok(list) => list,
     };
 
     state.media.remove_user_media_dir(&id).await;

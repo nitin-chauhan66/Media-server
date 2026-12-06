@@ -7,24 +7,13 @@ use std::path::{Path, PathBuf};
 
 const MAX_CONFIG_BYTES: u64 = 1024 * 1024; // 1 MiB safety limit for YAML config
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
 #[serde(default, deny_unknown_fields)]
 pub struct AppConfig {
     pub server: ServerConfig,
     pub storage: StorageConfig,
     pub runtime: RuntimeOverrides,
     pub auth: AuthConfig,
-}
-
-impl Default for AppConfig {
-    fn default() -> Self {
-        Self {
-            server: ServerConfig::default(),
-            storage: StorageConfig::default(),
-            runtime: RuntimeOverrides::default(),
-            auth: AuthConfig::default(),
-        }
-    }
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]

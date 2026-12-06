@@ -68,6 +68,16 @@ struct ExifMeta {
     orientation: u32,
 }
 
+struct IndexFileArgs {
+    full_path: PathBuf,
+    rel_path: String,
+    filename: String,
+    sha256: String,
+    kind: MediaKind,
+    ext: String,
+    owner_id: Option<String>,
+}
+
 impl MediaEngine {
     pub fn new(
         db: Database,
@@ -290,8 +300,16 @@ impl MediaEngine {
         }
 
         let rel_path = format!("{}/{}", rel_dir, dest_name);
-        self.index_file_at(dest_path, rel_path, safe_name, sha256, kind, ext, Some(uid))
-            .await
+        self.index_file_at(IndexFileArgs {
+            full_path: dest_path,
+            rel_path,
+            filename: safe_name,
+            sha256,
+            kind,
+            ext,
+            owner_id: Some(uid),
+        })
+        .await
     }
 
     /// Index a file that already resides inside `media_dir/users/<user_id>/...`.
@@ -363,21 +381,29 @@ impl MediaEngine {
             .to_string();
 
         let item = self
-            .index_file_at(full_path, rel_path, filename, sha256, kind, ext, Some(owner_id))
+            .index_file_at(IndexFileArgs {
+                full_path,
+                rel_path,
+                filename,
+                sha256,
+                kind,
+                ext,
+                owner_id: Some(owner_id),
+            })
             .await?;
         Ok(Some(item))
     }
 
-    async fn index_file_at(
-        &self,
-        full_path: PathBuf,
-        rel_path: String,
-        filename: String,
-        sha256: String,
-        kind: MediaKind,
-        ext: String,
-        owner_id: Option<String>,
-    ) -> Result<MediaItem> {
+    async fn index_file_at(&self, args: IndexFileArgs) -> Result<MediaItem> {
+        let IndexFileArgs {
+            full_path,
+            rel_path,
+            filename,
+            sha256,
+            kind,
+            ext,
+            owner_id,
+        } = args;
         let _permit = self.thumb_semaphore.acquire().await?;
 
         let thumb_path = self.thumb_path(&sha256);

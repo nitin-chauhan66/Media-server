@@ -1573,24 +1573,43 @@ impl Database {
         let mut conn = self.lock_conn()?;
         let tx = conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
 
-        let row: Option<(String, i32, Option<i64>, String, Option<String>)> = tx
+        struct InviteRow {
+            id: String,
+            is_admin_int: i32,
+            quota_bytes: Option<i64>,
+            expires_at: String,
+            used_at: Option<String>,
+        }
+
+        let row: Option<InviteRow> = tx
             .query_row(
                 "SELECT id, is_admin, quota_bytes, expires_at, used_at
                  FROM invites WHERE token_hash = ?1 LIMIT 1",
                 params![token_hash],
-                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?)),
+                |r| {
+                    Ok(InviteRow {
+                        id: r.get(0)?,
+                        is_admin_int: r.get(1)?,
+                        quota_bytes: r.get(2)?,
+                        expires_at: r.get(3)?,
+                        used_at: r.get(4)?,
+                    })
+                },
             )
             .optional()?;
 
-        let Some((invite_id, is_admin_int, quota_bytes, expires_at, used_at)) = row else {
+        let Some(inv) = row else {
             return Ok(None);
         };
-        if used_at.is_some() || expires_at <= now {
+        if inv.used_at.is_some() || inv.expires_at <= now {
             return Ok(None);
         }
 
         let user_id = Uuid::new_v4().to_string();
-        let is_admin = is_admin_int != 0;
+        let is_admin = inv.is_admin_int != 0;
+        let is_admin_int = inv.is_admin_int;
+        let quota_bytes = inv.quota_bytes;
+        let invite_id = inv.id;
         tx.execute(
             "INSERT INTO users (id, username, display_name, password_hash, is_admin, quota_bytes, created_at)
              VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)",
