@@ -1,3 +1,4 @@
+import { Image } from 'expo-image';
 import * as ImagePicker from 'expo-image-picker';
 import React, { createContext, useCallback, useContext, useEffect, useMemo, useRef, useState } from 'react';
 import { AppState, type AppStateStatus, useColorScheme } from 'react-native';
@@ -9,7 +10,7 @@ import {
   syncBackgroundBackupRegistration,
 } from '../services/backup';
 import { compareMediaDesc, mergeSortedMediaDesc } from '../services/backupCore';
-import { getQueueStats, markAssetDoneFromManualUpload } from '../storage/backupDb';
+import { clearBackupDb, getQueueStats, markAssetDoneFromManualUpload } from '../storage/backupDb';
 import {
   clearSessionCaches,
   DEFAULT_BACKUP_SETTINGS,
@@ -19,10 +20,14 @@ import {
   getCachedMedia,
   getCachedUser,
   getGridDensity,
+  getProfileToken,
+  getSavedAccounts,
   getServerUrl,
   getSyncCursor,
   getThemePreference,
   isMediaCacheTruncated,
+  removeAccountProfile,
+  saveAccountProfile,
   setAuthToken,
   setBackupSettings,
   setCachedAlbums,
@@ -35,6 +40,7 @@ import {
 } from '../storage/store';
 import { DARK_COLORS, LIGHT_COLORS, type LuminaColors } from '../theme/tokens';
 import type {
+  AccountProfile,
   Album,
   BackupProgress,
   BackupSettings,
@@ -65,6 +71,7 @@ export interface AppAuthContextValue {
   serverUrl: string | null;
   user: UserInfo | null;
   client: LuminaClient;
+  savedAccounts: AccountProfile[];
 }
 
 export interface LibraryContextValue {
@@ -96,6 +103,8 @@ export interface AppActionsContextValue {
   }) => Promise<void>;
   updateServerUrl: (rawUrl: string) => Promise<'connected' | 'needs_auth'>;
   signOut: () => Promise<void>;
+  switchAccount: (profileId: string) => Promise<void>;
+  removeSavedAccount: (profileId: string) => Promise<void>;
   refreshLibrary: (fullResync?: boolean) => Promise<void>;
   refreshSpecs: () => Promise<void>;
   toggleFavorite: (item: MediaItem) => Promise<void>;
@@ -134,6 +143,7 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
   const [ready, setReady] = useState(false);
   const [serverUrlState, setServerUrlState] = useState<string | null>(null);
   const [user, setUser] = useState<UserInfo | null>(null);
+  const [savedAccounts, setSavedAccounts] = useState<AccountProfile[]>([]);
   const [themePref, setThemePrefState] = useState<ThemePreference>('system');
   const [gridColumns, setGridColumnsState] = useState<GridDensity>(3);
 
@@ -271,7 +281,11 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
     await clientRef.current.logout();
     clientRef.current.setToken(null);
     await clearSessionCaches();
+    await clearBackupDb().catch(() => {});
+    await Image.clearDiskCache().catch(() => {});
+    await Image.clearMemoryCache().catch(() => {});
     await syncBackgroundBackupRegistration(false);
+    setBackupSettingsState(DEFAULT_BACKUP_SETTINGS);
     setUser(null);
     allMediaRef.current = [];
     setAllMedia([]);
@@ -485,6 +499,10 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
     });
   }, [user, backupSettings.enabled, runBackup]);
 
+  useEffect(() => {
+    getSavedAccounts().then(setSavedAccounts).catch(() => {});
+  }, []);
+
   const connectAndSignIn = useCallback(
     async ({
       serverUrl,
@@ -508,12 +526,19 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
       setAlbums([]);
       setBuckets([]);
       setSystemSpecs(null);
-      await Promise.all([
+      const profile: AccountProfile = {
+        id: `${norm}::${nextUser.id}`,
+        serverUrl: norm,
+        user: nextUser,
+      };
+      const [, , , , nextProfiles] = await Promise.all([
         setServerUrl(norm),
         setAuthToken(token),
         setCachedUser(nextUser),
         setSyncCursor(null),
+        saveAccountProfile(profile, token),
       ]);
+      setSavedAccounts(nextProfiles);
       await refreshLibrary(true);
       const bSettings = await getBackupSettings();
       await syncBackgroundBackupRegistration(bSettings.enabled);
@@ -521,6 +546,38 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
     },
     [refreshLibrary, runBackup],
   );
+
+  const switchAccount = useCallback(
+    async (profileId: string) => {
+      const target = savedAccounts.find((p) => p.id === profileId);
+      if (!target) {
+        throw new Error('Saved account not found');
+      }
+      const token = await getProfileToken(profileId);
+      if (!token) {
+        throw new Error('Saved session expired. Please sign in again.');
+      }
+      const probe = new LuminaClient(target.serverUrl, token);
+      const freshUser = await probe.me();
+      await cancelBackupCycle();
+      await clearSessionCaches();
+      await clearBackupDb().catch(() => {});
+      await Image.clearDiskCache().catch(() => {});
+      await Image.clearMemoryCache().catch(() => {});
+      setBackupSettingsState(DEFAULT_BACKUP_SETTINGS);
+      await connectAndSignIn({
+        serverUrl: target.serverUrl,
+        token,
+        user: freshUser,
+      });
+    },
+    [savedAccounts, connectAndSignIn],
+  );
+
+  const removeSavedAccount = useCallback(async (profileId: string) => {
+    const next = await removeAccountProfile(profileId);
+    setSavedAccounts(next);
+  }, []);
 
   const updateServerUrl = useCallback(
     async (rawUrl: string): Promise<'connected' | 'needs_auth'> => {
@@ -832,8 +889,8 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
   );
 
   const authValue = useMemo<AppAuthContextValue>(
-    () => ({ ready, serverUrl: serverUrlState, user, client }),
-    [ready, serverUrlState, user, client],
+    () => ({ ready, serverUrl: serverUrlState, user, client, savedAccounts }),
+    [ready, serverUrlState, user, client, savedAccounts],
   );
 
   const libraryValue = useMemo<LibraryContextValue>(
@@ -878,6 +935,8 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
       connectAndSignIn,
       updateServerUrl,
       signOut,
+      switchAccount,
+      removeSavedAccount,
       refreshLibrary,
       refreshSpecs,
       toggleFavorite,
@@ -899,6 +958,8 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
       connectAndSignIn,
       updateServerUrl,
       signOut,
+      switchAccount,
+      removeSavedAccount,
       refreshLibrary,
       refreshSpecs,
       toggleFavorite,

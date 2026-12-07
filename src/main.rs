@@ -128,12 +128,14 @@ fn main() -> anyhow::Result<()> {
         let media = MediaEngine::new(
             db.clone(),
             media_dir.clone(),
-            thumb_dir,
+            thumb_dir.clone(),
             profile.tuning.thumb_max_px,
             thumb_jpeg_quality,
             profile.tuning.thumb_concurrency,
             profile.ffmpeg_available,
         )?;
+
+        media.migrate_legacy_media_dir(&thumb_dir, &temp_dir)?;
 
         if scan_on_startup {
             let scanner = media.clone();
@@ -1027,6 +1029,1039 @@ auth:
             serde_json::from_slice(&sync2_res.into_body().collect().await.unwrap().to_bytes())
                 .unwrap();
         assert_eq!(sync2_json["deleted_ids"][0], media_id);
+
+        let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    #[tokio::test]
+    async fn test_strict_multiuser_isolation_and_duplicate_sha256() {
+        use axum::{
+            body::Body,
+            http::{header, Request, StatusCode},
+        };
+        use http_body_util::BodyExt;
+        use tower::ServiceExt;
+        use uuid::Uuid;
+
+        let tmp = std::env::temp_dir().join(format!("lumina_iso_test_{}", Uuid::new_v4()));
+        let media_dir = tmp.join("media");
+        let thumb_dir = tmp.join("thumbs");
+        let temp_dir = tmp.join("tmp");
+        std::fs::create_dir_all(&media_dir).unwrap();
+        std::fs::create_dir_all(&thumb_dir).unwrap();
+        std::fs::create_dir_all(&temp_dir).unwrap();
+
+        let db = Database::open(&tmp.join("test.db"), 4096).unwrap();
+        let media = MediaEngine::new(
+            db.clone(),
+            media_dir.clone(),
+            thumb_dir.clone(),
+            400,
+            82,
+            2,
+            false,
+        )
+        .unwrap();
+        let profile = DeviceProfile::detect(&media_dir);
+        let state = Arc::new(AppState {
+            db: db.clone(),
+            media: media.clone(),
+            device_profile: profile,
+            temp_dir,
+            session_ttl_secs: 3600,
+            argon2_memory_kib: 4096,
+            max_upload_bytes: 16 * 1024 * 1024,
+            config_path: None,
+            cors_allowed_origins: vec![],
+            login_limiter: Arc::new(LoginRateLimiter::default()),
+        });
+        let app = build_router(state);
+
+        // Setup admin
+        let setup_res = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/api/auth/setup")
+                    .header(header::CONTENT_TYPE, "application/json")
+                    .body(Body::from(
+                        r#"{"username":"admin","password":"password123"}"#,
+                    ))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        let setup_json: serde_json::Value =
+            serde_json::from_slice(&setup_res.into_body().collect().await.unwrap().to_bytes())
+                .unwrap();
+        let admin_token = setup_json["token"].as_str().unwrap().to_string();
+        let admin_id = setup_json["user"]["id"].as_str().unwrap().to_string();
+
+        // Create member1
+        let create_res = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/api/auth/users")
+                    .header(header::AUTHORIZATION, format!("Bearer {}", admin_token))
+                    .header(header::CONTENT_TYPE, "application/json")
+                    .body(Body::from(
+                        r#"{"username":"member1","password":"memberpass","is_admin":false}"#,
+                    ))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(create_res.status(), StatusCode::CREATED);
+        let member_user: serde_json::Value =
+            serde_json::from_slice(&create_res.into_body().collect().await.unwrap().to_bytes())
+                .unwrap();
+        let member_id = member_user["id"].as_str().unwrap().to_string();
+
+        let login_res = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/api/auth/login")
+                    .header(header::CONTENT_TYPE, "application/json")
+                    .body(Body::from(
+                        r#"{"username":"member1","password":"memberpass"}"#,
+                    ))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        let login_json: serde_json::Value =
+            serde_json::from_slice(&login_res.into_body().collect().await.unwrap().to_bytes())
+                .unwrap();
+        let member_token = login_json["token"].as_str().unwrap().to_string();
+
+        // Build 64x64 PNG
+        let mut png_bytes = Vec::new();
+        {
+            let img = image::RgbaImage::from_pixel(64, 64, image::Rgba([20, 180, 90, 255]));
+            let enc = image::codecs::png::PngEncoder::new(&mut png_bytes);
+            use image::ImageEncoder;
+            enc.write_image(img.as_raw(), 64, 64, image::ColorType::Rgba8.into())
+                .unwrap();
+        }
+        let make_upload_body = |name: &str| {
+            let boundary = "----LuminaIsoBoundary";
+            let mut mp = Vec::new();
+            mp.extend_from_slice(
+                format!(
+                    "--{b}\r\nContent-Disposition: form-data; name=\"file\"; filename=\"{n}\"\r\nContent-Type: image/png\r\n\r\n",
+                    b = boundary,
+                    n = name
+                )
+                .as_bytes(),
+            );
+            mp.extend_from_slice(&png_bytes);
+            mp.extend_from_slice(format!("\r\n--{}--\r\n", boundary).as_bytes());
+            (boundary, mp)
+        };
+
+        // Member uploads PNG
+        let (b1, mp1) = make_upload_body("member.png");
+        let up1 = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/api/media/upload")
+                    .header(header::AUTHORIZATION, format!("Bearer {}", member_token))
+                    .header(
+                        header::CONTENT_TYPE,
+                        format!("multipart/form-data; boundary={}", b1),
+                    )
+                    .body(Body::from(mp1))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(up1.status(), StatusCode::CREATED);
+        let up1_json: serde_json::Value =
+            serde_json::from_slice(&up1.into_body().collect().await.unwrap().to_bytes())
+                .unwrap();
+        let m_media_id = up1_json["uploaded"][0]["id"].as_str().unwrap().to_string();
+        let m_rel = up1_json["uploaded"][0]["relative_path"]
+            .as_str()
+            .unwrap()
+            .to_string();
+        let sha256 = up1_json["uploaded"][0]["sha256"]
+            .as_str()
+            .unwrap()
+            .to_string();
+        assert!(m_rel.starts_with(&format!("users/{}/", member_id)));
+
+        // Admin MUST NOT see member's media
+        let admin_list = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("GET")
+                    .uri("/api/media")
+                    .header(header::AUTHORIZATION, format!("Bearer {}", admin_token))
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        let admin_list_json: serde_json::Value = serde_json::from_slice(
+            &admin_list.into_body().collect().await.unwrap().to_bytes(),
+        )
+        .unwrap();
+        assert_eq!(admin_list_json["total"], 0);
+
+        let admin_get_member = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("GET")
+                    .uri(format!("/api/media/{}", m_media_id))
+                    .header(header::AUTHORIZATION, format!("Bearer {}", admin_token))
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(admin_get_member.status(), StatusCode::NOT_FOUND);
+
+        // Admin uploads the exact same SHA-256 PNG -> gets own independent MediaItem
+        let (b2, mp2) = make_upload_body("admin.png");
+        let up2 = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/api/media/upload")
+                    .header(header::AUTHORIZATION, format!("Bearer {}", admin_token))
+                    .header(
+                        header::CONTENT_TYPE,
+                        format!("multipart/form-data; boundary={}", b2),
+                    )
+                    .body(Body::from(mp2))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(up2.status(), StatusCode::CREATED);
+        let up2_json: serde_json::Value =
+            serde_json::from_slice(&up2.into_body().collect().await.unwrap().to_bytes())
+                .unwrap();
+        let a_media_id = up2_json["uploaded"][0]["id"].as_str().unwrap().to_string();
+        let a_rel = up2_json["uploaded"][0]["relative_path"]
+            .as_str()
+            .unwrap()
+            .to_string();
+        assert_ne!(a_media_id, m_media_id);
+        assert!(a_rel.starts_with(&format!("users/{}/", admin_id)));
+
+        // Member deletes their copy -> shared thumbnail must remain for admin
+        let del_m = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("DELETE")
+                    .uri(format!("/api/media/{}", m_media_id))
+                    .header(header::AUTHORIZATION, format!("Bearer {}", member_token))
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(del_m.status(), StatusCode::OK);
+        assert!(!media_dir.join(&m_rel).exists());
+        assert!(media_dir.join(&a_rel).exists());
+        assert!(media.thumb_path(&sha256).exists());
+
+        // Admin deletes last copy -> now thumbnail is removed
+        let del_a = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("DELETE")
+                    .uri(format!("/api/media/{}", a_media_id))
+                    .header(header::AUTHORIZATION, format!("Bearer {}", admin_token))
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(del_a.status(), StatusCode::OK);
+        assert!(!media.thumb_path(&sha256).exists());
+
+        // User lifecycle: PATCH & DELETE
+        let patch_u = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("PATCH")
+                    .uri(format!("/api/auth/users/{}", member_id))
+                    .header(header::AUTHORIZATION, format!("Bearer {}", admin_token))
+                    .header(header::CONTENT_TYPE, "application/json")
+                    .body(Body::from(r#"{"display_name":"Member One","is_admin":true}"#))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(patch_u.status(), StatusCode::OK);
+        let patch_u_json: serde_json::Value =
+            serde_json::from_slice(&patch_u.into_body().collect().await.unwrap().to_bytes())
+                .unwrap();
+        assert_eq!(patch_u_json["display_name"], "Member One");
+        assert_eq!(patch_u_json["is_admin"], true);
+
+        // Old member session token was revoked on role change
+        let old_me = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("GET")
+                    .uri("/api/auth/me")
+                    .header(header::AUTHORIZATION, format!("Bearer {}", member_token))
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(old_me.status(), StatusCode::UNAUTHORIZED);
+
+        // Admin cannot delete self
+        let del_self = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("DELETE")
+                    .uri(format!("/api/auth/users/{}", admin_id))
+                    .header(header::AUTHORIZATION, format!("Bearer {}", admin_token))
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(del_self.status(), StatusCode::BAD_REQUEST);
+
+        // Admin deletes member1
+        let del_u = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("DELETE")
+                    .uri(format!("/api/auth/users/{}", member_id))
+                    .header(header::AUTHORIZATION, format!("Bearer {}", admin_token))
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(del_u.status(), StatusCode::OK);
+        assert!(!media_dir.join("users").join(&member_id).exists());
+
+        let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn test_legacy_single_user_dir_migration() {
+        use uuid::Uuid;
+
+        let tmp = std::env::temp_dir().join(format!("lumina_mig_test_{}", Uuid::new_v4()));
+        let media_dir = tmp.join("media");
+        let thumb_dir = tmp.join("thumbs");
+        let temp_dir = tmp.join("tmp");
+        std::fs::create_dir_all(media_dir.join("2025/12")).unwrap();
+        std::fs::create_dir_all(&thumb_dir).unwrap();
+        std::fs::create_dir_all(&temp_dir).unwrap();
+        std::fs::write(media_dir.join("2025/12/legacy.jpg"), b"fakejpg").unwrap();
+
+        let db = Database::open(&tmp.join("test.db"), 4096).unwrap();
+        let hash = auth::hash_password("password123").unwrap();
+        let admin = db
+            .create_initial_admin("admin", Some("Admin"), &hash)
+            .unwrap()
+            .unwrap();
+
+        db.insert_media(&models::MediaItem {
+            id: "legacy-1".into(),
+            sha256: "b".repeat(64),
+            filename: "legacy.jpg".into(),
+            relative_path: "2025/12/legacy.jpg".into(),
+            mime_type: "image/jpeg".into(),
+            kind: models::MediaKind::Photo,
+            size_bytes: 7,
+            width: Some(10),
+            height: Some(10),
+            duration_secs: None,
+            taken_at: "2025-12-01T00:00:00Z".into(),
+            created_at: "2025-12-01T00:00:00Z".into(),
+            updated_at: "2025-12-01T00:00:00Z".into(),
+            camera_make: None,
+            camera_model: None,
+            lens: None,
+            iso: None,
+            aperture: None,
+            shutter_speed: None,
+            focal_length: None,
+            gps_lat: None,
+            gps_lon: None,
+            has_thumb: false,
+            is_favorite: false,
+            is_trashed: false,
+            caption: None,
+            owner_id: None,
+        })
+        .unwrap();
+
+        let media =
+            MediaEngine::new(db.clone(), media_dir.clone(), thumb_dir.clone(), 400, 82, 2, false)
+                .unwrap();
+
+        let moved1 = media
+            .migrate_legacy_media_dir(&thumb_dir, &temp_dir)
+            .unwrap();
+        assert_eq!(moved1, 1);
+
+        // Idempotent second run
+        let moved2 = media
+            .migrate_legacy_media_dir(&thumb_dir, &temp_dir)
+            .unwrap();
+        assert_eq!(moved2, 0);
+
+        let expected_rel = format!("users/{}/2025/12/legacy.jpg", admin.id);
+        assert!(!media_dir.join("2025").exists());
+        assert!(media_dir.join(&expected_rel).exists());
+
+        let item = db.get_media_for_user("legacy-1", &admin).unwrap().unwrap();
+        assert_eq!(item.relative_path, expected_rel);
+        assert_eq!(item.owner_id.as_deref(), Some(admin.id.as_str()));
+
+        let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    #[tokio::test]
+    async fn test_quotas_invites_and_album_sharing() {
+        use axum::{
+            body::Body,
+            http::{header, Request, StatusCode},
+        };
+        use http_body_util::BodyExt;
+        use tower::ServiceExt;
+        use uuid::Uuid;
+
+        let tmp = std::env::temp_dir().join(format!("lumina_p2_test_{}", Uuid::new_v4()));
+        let media_dir = tmp.join("media");
+        let thumb_dir = tmp.join("thumbs");
+        let temp_dir = tmp.join("tmp");
+        std::fs::create_dir_all(&media_dir).unwrap();
+        std::fs::create_dir_all(&thumb_dir).unwrap();
+        std::fs::create_dir_all(&temp_dir).unwrap();
+
+        let db = Database::open(&tmp.join("test.db"), 4096).unwrap();
+        let media = MediaEngine::new(
+            db.clone(),
+            media_dir.clone(),
+            thumb_dir.clone(),
+            400,
+            82,
+            2,
+            false,
+        )
+        .unwrap();
+        let profile = DeviceProfile::detect(&media_dir);
+        let state = Arc::new(AppState {
+            db: db.clone(),
+            media,
+            device_profile: profile,
+            temp_dir,
+            session_ttl_secs: 3600,
+            argon2_memory_kib: 4096,
+            max_upload_bytes: 16 * 1024 * 1024,
+            config_path: None,
+            cors_allowed_origins: vec![],
+            login_limiter: Arc::new(LoginRateLimiter::default()),
+        });
+        let app = build_router(state);
+
+        // 1. Setup admin
+        let setup_res = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/api/auth/setup")
+                    .header(header::CONTENT_TYPE, "application/json")
+                    .body(Body::from(
+                        r#"{"username":"admin","password":"password123"}"#,
+                    ))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        let setup_json: serde_json::Value =
+            serde_json::from_slice(&setup_res.into_body().collect().await.unwrap().to_bytes())
+                .unwrap();
+        let admin_token = setup_json["token"].as_str().unwrap().to_string();
+
+        // 2. Admin creates an invite with a tiny 10-byte quota
+        let inv_res = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/api/auth/invites")
+                    .header(header::AUTHORIZATION, format!("Bearer {}", admin_token))
+                    .header(header::CONTENT_TYPE, "application/json")
+                    .body(Body::from(r#"{"quota_bytes":10,"expires_hours":24}"#))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(inv_res.status(), StatusCode::CREATED);
+        let inv_json: serde_json::Value =
+            serde_json::from_slice(&inv_res.into_body().collect().await.unwrap().to_bytes())
+                .unwrap();
+        let invite_token = inv_json["token"].as_str().unwrap().to_string();
+
+        // 3. Invited user registers
+        let reg_res = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/api/auth/register")
+                    .header(header::CONTENT_TYPE, "application/json")
+                    .body(Body::from(format!(
+                        r#"{{"token":"{}","username":"bob","password":"bobpassword","display_name":"Bob"}}"#,
+                        invite_token
+                    )))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(reg_res.status(), StatusCode::CREATED);
+        let reg_json: serde_json::Value =
+            serde_json::from_slice(&reg_res.into_body().collect().await.unwrap().to_bytes())
+                .unwrap();
+        let bob_token = reg_json["token"].as_str().unwrap().to_string();
+        assert_eq!(reg_json["user"]["quota_bytes"], 10);
+
+        // Reusing invite fails
+        let reuse_res = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/api/auth/register")
+                    .header(header::CONTENT_TYPE, "application/json")
+                    .body(Body::from(format!(
+                        r#"{{"token":"{}","username":"bob2","password":"bobpassword"}}"#,
+                        invite_token
+                    )))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(reuse_res.status(), StatusCode::BAD_REQUEST);
+
+        // 4. Bob's upload exceeds 10-byte quota -> 413 Payload Too Large
+        let mut png_bytes = Vec::new();
+        {
+            let img = image::RgbaImage::from_pixel(32, 32, image::Rgba([255, 0, 0, 255]));
+            let enc = image::codecs::png::PngEncoder::new(&mut png_bytes);
+            use image::ImageEncoder;
+            enc.write_image(img.as_raw(), 32, 32, image::ColorType::Rgba8.into())
+                .unwrap();
+        }
+        let make_upload = |name: &str| {
+            let boundary = "----LuminaP2Boundary";
+            let mut mp = Vec::new();
+            mp.extend_from_slice(
+                format!(
+                    "--{b}\r\nContent-Disposition: form-data; name=\"file\"; filename=\"{n}\"\r\nContent-Type: image/png\r\n\r\n",
+                    b = boundary,
+                    n = name
+                )
+                .as_bytes(),
+            );
+            mp.extend_from_slice(&png_bytes);
+            mp.extend_from_slice(format!("\r\n--{}--\r\n", boundary).as_bytes());
+            (boundary, mp)
+        };
+        let (b1, mp1) = make_upload("over_quota.png");
+        let quota_res = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/api/media/upload")
+                    .header(header::AUTHORIZATION, format!("Bearer {}", bob_token))
+                    .header(
+                        header::CONTENT_TYPE,
+                        format!("multipart/form-data; boundary={}", b1),
+                    )
+                    .body(Body::from(mp1))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(quota_res.status(), StatusCode::PAYLOAD_TOO_LARGE);
+
+        // 5. Admin uploads a photo, creates an album, adds photo, shares with Bob + creates public link
+        let (b2, mp2) = make_upload("shared.png");
+        let up_res = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/api/media/upload")
+                    .header(header::AUTHORIZATION, format!("Bearer {}", admin_token))
+                    .header(
+                        header::CONTENT_TYPE,
+                        format!("multipart/form-data; boundary={}", b2),
+                    )
+                    .body(Body::from(mp2))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(up_res.status(), StatusCode::CREATED);
+        let up_json: serde_json::Value =
+            serde_json::from_slice(&up_res.into_body().collect().await.unwrap().to_bytes())
+                .unwrap();
+        let media_id = up_json["uploaded"][0]["id"].as_str().unwrap().to_string();
+
+        let alb_res = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/api/albums")
+                    .header(header::AUTHORIZATION, format!("Bearer {}", admin_token))
+                    .header(header::CONTENT_TYPE, "application/json")
+                    .body(Body::from(r#"{"name":"Family Trip"}"#))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        let alb_json: serde_json::Value =
+            serde_json::from_slice(&alb_res.into_body().collect().await.unwrap().to_bytes())
+                .unwrap();
+        let album_id = alb_json["id"].as_str().unwrap().to_string();
+
+        let _ = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri(format!("/api/albums/{}/items", album_id))
+                    .header(header::AUTHORIZATION, format!("Bearer {}", admin_token))
+                    .header(header::CONTENT_TYPE, "application/json")
+                    .body(Body::from(format!(r#"{{"media_ids":["{}"]}}"#, media_id)))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+
+        let share_res = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri(format!("/api/albums/{}/shares", album_id))
+                    .header(header::AUTHORIZATION, format!("Bearer {}", admin_token))
+                    .header(header::CONTENT_TYPE, "application/json")
+                    .body(Body::from(r#"{"username":"bob"}"#))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(share_res.status(), StatusCode::CREATED);
+
+        // Bob sees the shared album and can stream its media, but cannot mutate it
+        let bob_albums = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("GET")
+                    .uri("/api/albums")
+                    .header(header::AUTHORIZATION, format!("Bearer {}", bob_token))
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        let bob_albums_json: serde_json::Value = serde_json::from_slice(
+            &bob_albums.into_body().collect().await.unwrap().to_bytes(),
+        )
+        .unwrap();
+        assert_eq!(bob_albums_json.as_array().unwrap().len(), 1);
+        assert_eq!(bob_albums_json[0]["is_shared"], true);
+
+        let bob_album_media = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("GET")
+                    .uri(format!("/api/media?album_id={}", album_id))
+                    .header(header::AUTHORIZATION, format!("Bearer {}", bob_token))
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(bob_album_media.status(), StatusCode::OK);
+        let bob_am_json: serde_json::Value = serde_json::from_slice(
+            &bob_album_media.into_body().collect().await.unwrap().to_bytes(),
+        )
+        .unwrap();
+        assert_eq!(bob_am_json["total"], 1);
+
+        let bob_patch = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("PATCH")
+                    .uri(format!("/api/media/{}", media_id))
+                    .header(header::AUTHORIZATION, format!("Bearer {}", bob_token))
+                    .header(header::CONTENT_TYPE, "application/json")
+                    .body(Body::from(r#"{"is_favorite":true}"#))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(bob_patch.status(), StatusCode::NOT_FOUND);
+
+        // Public share link works unauthenticated
+        let link_res = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri(format!("/api/albums/{}/share-links", album_id))
+                    .header(header::AUTHORIZATION, format!("Bearer {}", admin_token))
+                    .header(header::CONTENT_TYPE, "application/json")
+                    .body(Body::from("{}"))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(link_res.status(), StatusCode::CREATED);
+        let link_json: serde_json::Value =
+            serde_json::from_slice(&link_res.into_body().collect().await.unwrap().to_bytes())
+                .unwrap();
+        let share_token = link_json["token"].as_str().unwrap().to_string();
+
+        let pub_res = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("GET")
+                    .uri(format!("/api/share/{}", share_token))
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(pub_res.status(), StatusCode::OK);
+        let pub_json: serde_json::Value =
+            serde_json::from_slice(&pub_res.into_body().collect().await.unwrap().to_bytes())
+                .unwrap();
+        assert_eq!(pub_json["items"].as_array().unwrap().len(), 1);
+
+        let pub_thumb = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("GET")
+                    .uri(format!(
+                        "/api/share/{}/media/{}/thumb",
+                        share_token, media_id
+                    ))
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(pub_thumb.status(), StatusCode::OK);
+
+        // Shared user MUST NOT see owner's trashed items in shared album
+        let _ = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("PATCH")
+                    .uri(format!("/api/media/{}", media_id))
+                    .header(header::AUTHORIZATION, format!("Bearer {}", admin_token))
+                    .header(header::CONTENT_TYPE, "application/json")
+                    .body(Body::from(r#"{"is_trashed":true}"#))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        let bob_trashed_shared = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("GET")
+                    .uri(format!("/api/media?album_id={}&trashed=true", album_id))
+                    .header(header::AUTHORIZATION, format!("Bearer {}", bob_token))
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        let bob_ts_json: serde_json::Value = serde_json::from_slice(
+            &bob_trashed_shared.into_body().collect().await.unwrap().to_bytes(),
+        )
+        .unwrap();
+        assert_eq!(bob_ts_json["total"], 0);
+
+        // Changing password revokes other sessions while keeping current session active
+        let bob_login2 = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/api/auth/login")
+                    .header(header::CONTENT_TYPE, "application/json")
+                    .body(Body::from(r#"{"username":"bob","password":"bobpassword"}"#))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        let bob_login2_json: serde_json::Value = serde_json::from_slice(
+            &bob_login2.into_body().collect().await.unwrap().to_bytes(),
+        )
+        .unwrap();
+        let bob_token2 = bob_login2_json["token"].as_str().unwrap().to_string();
+
+        let pw_res = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/api/auth/password")
+                    .header(header::AUTHORIZATION, format!("Bearer {}", bob_token))
+                    .header(header::CONTENT_TYPE, "application/json")
+                    .body(Body::from(
+                        r#"{"current_password":"bobpassword","new_password":"bobpassword2"}"#,
+                    ))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(pw_res.status(), StatusCode::OK);
+
+        let cur_me = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("GET")
+                    .uri("/api/auth/me")
+                    .header(header::AUTHORIZATION, format!("Bearer {}", bob_token))
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(cur_me.status(), StatusCode::OK);
+
+        let other_me = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("GET")
+                    .uri("/api/auth/me")
+                    .header(header::AUTHORIZATION, format!("Bearer {}", bob_token2))
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(other_me.status(), StatusCode::UNAUTHORIZED);
+
+        let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    #[tokio::test]
+    async fn test_admin_controlled_open_registration() {
+        use axum::{
+            body::Body,
+            http::{header, Request, StatusCode},
+        };
+        use http_body_util::BodyExt;
+        use tower::ServiceExt;
+        use uuid::Uuid;
+
+        let tmp = std::env::temp_dir().join(format!("lumina_reg_test_{}", Uuid::new_v4()));
+        let media_dir = tmp.join("media");
+        let thumb_dir = tmp.join("thumbs");
+        let temp_dir = tmp.join("tmp");
+        std::fs::create_dir_all(&media_dir).unwrap();
+        std::fs::create_dir_all(&thumb_dir).unwrap();
+        std::fs::create_dir_all(&temp_dir).unwrap();
+
+        let db = Database::open(&tmp.join("test.db"), 4096).unwrap();
+        let media =
+            MediaEngine::new(db.clone(), media_dir.clone(), thumb_dir, 400, 82, 2, false).unwrap();
+        let profile = DeviceProfile::detect(&media_dir);
+        let state = Arc::new(AppState {
+            db,
+            media,
+            device_profile: profile,
+            temp_dir,
+            session_ttl_secs: 3600,
+            argon2_memory_kib: 4096,
+            max_upload_bytes: 16 * 1024 * 1024,
+            config_path: None,
+            cors_allowed_origins: vec![],
+            login_limiter: Arc::new(LoginRateLimiter::default()),
+        });
+        let app = build_router(state);
+
+        // Setup admin
+        let setup_res = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/api/auth/setup")
+                    .header(header::CONTENT_TYPE, "application/json")
+                    .body(Body::from(
+                        r#"{"username":"admin","password":"password123"}"#,
+                    ))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        let setup_json: serde_json::Value =
+            serde_json::from_slice(&setup_res.into_body().collect().await.unwrap().to_bytes())
+                .unwrap();
+        let admin_token = setup_json["token"].as_str().unwrap().to_string();
+
+        // Open registration without token is disabled by default -> 403
+        let blocked_res = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/api/auth/register")
+                    .header(header::CONTENT_TYPE, "application/json")
+                    .body(Body::from(
+                        r#"{"username":"alice","password":"alicepassword"}"#,
+                    ))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(blocked_res.status(), StatusCode::FORBIDDEN);
+
+        // Admin enables open registration
+        let enable_res = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("PATCH")
+                    .uri("/api/auth/settings")
+                    .header(header::AUTHORIZATION, format!("Bearer {}", admin_token))
+                    .header(header::CONTENT_TYPE, "application/json")
+                    .body(Body::from(r#"{"allow_registration":true}"#))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(enable_res.status(), StatusCode::OK);
+
+        // Auth status reflects allow_registration: true
+        let status_res = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("GET")
+                    .uri("/api/auth/status")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        let status_json: serde_json::Value =
+            serde_json::from_slice(&status_res.into_body().collect().await.unwrap().to_bytes())
+                .unwrap();
+        assert_eq!(status_json["allow_registration"], true);
+
+        // Open registration without token succeeds -> 201 Created (non-admin)
+        let reg_res = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/api/auth/register")
+                    .header(header::CONTENT_TYPE, "application/json")
+                    .body(Body::from(
+                        r#"{"username":"alice","password":"alicepassword","display_name":"Alice"}"#,
+                    ))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(reg_res.status(), StatusCode::CREATED);
+        let reg_json: serde_json::Value =
+            serde_json::from_slice(&reg_res.into_body().collect().await.unwrap().to_bytes())
+                .unwrap();
+        let alice_token = reg_json["token"].as_str().unwrap().to_string();
+        assert_eq!(reg_json["user"]["is_admin"], false);
+        assert_eq!(reg_json["user"]["username"], "alice");
+
+        // Non-admin cannot change auth settings -> 403
+        let member_toggle = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("PATCH")
+                    .uri("/api/auth/settings")
+                    .header(header::AUTHORIZATION, format!("Bearer {}", alice_token))
+                    .header(header::CONTENT_TYPE, "application/json")
+                    .body(Body::from(r#"{"allow_registration":false}"#))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(member_toggle.status(), StatusCode::FORBIDDEN);
+
+        // Admin disables open registration -> subsequent open registration returns 403
+        let disable_res = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("PATCH")
+                    .uri("/api/auth/settings")
+                    .header(header::AUTHORIZATION, format!("Bearer {}", admin_token))
+                    .header(header::CONTENT_TYPE, "application/json")
+                    .body(Body::from(r#"{"allow_registration":false}"#))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(disable_res.status(), StatusCode::OK);
+
+        let blocked2 = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/api/auth/register")
+                    .header(header::CONTENT_TYPE, "application/json")
+                    .body(Body::from(
+                        r#"{"username":"charlie","password":"charliepassword"}"#,
+                    ))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(blocked2.status(), StatusCode::FORBIDDEN);
 
         let _ = std::fs::remove_dir_all(&tmp);
     }

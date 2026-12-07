@@ -641,3 +641,13 @@ export async function getFolderBackupStats(): Promise<Record<string, FolderBacku
 
   return map;
 }
+
+export async function clearBackupDb(): Promise<void> {
+  const db = await getBackupDb();
+  await db.execAsync(`
+    DELETE FROM backup_queue;
+    DELETE FROM folder_sync_state;
+    DELETE FROM album_assets;
+    DELETE FROM backup_meta;
+  `);
+}

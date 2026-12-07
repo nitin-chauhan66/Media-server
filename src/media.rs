@@ -68,6 +68,16 @@ struct ExifMeta {
     orientation: u32,
 }
 
+struct IndexFileArgs {
+    full_path: PathBuf,
+    rel_path: String,
+    filename: String,
+    sha256: String,
+    kind: MediaKind,
+    ext: String,
+    owner_id: Option<String>,
+}
+
 impl MediaEngine {
     pub fn new(
         db: Database,
@@ -203,13 +213,15 @@ impl MediaEngine {
         self.media_dir.join(relative_path)
     }
 
-    /// Ingest an uploaded file from a temporary path into the managed media library.
-    pub async fn ingest_uploaded_file(
+    /// Ingest an uploaded file from a temporary path, checking `quota_bytes` only after SHA-256 deduplication.
+    pub async fn ingest_uploaded_file_with_quota(
         &self,
         temp_path: PathBuf,
         original_filename: String,
         owner_id: Option<String>,
+        quota_bytes: Option<i64>,
     ) -> Result<MediaItem> {
+        let uid = owner_id.ok_or_else(|| anyhow::anyhow!("Owner ID is required for upload"))?;
         let ext = Path::new(&original_filename)
             .extension()
             .and_then(|e| e.to_str())
@@ -226,11 +238,12 @@ impl MediaEngine {
         })
         .await??;
 
-        // Deduplicate by SHA-256 without blocking the Tokio async worker
+        // Deduplicate by (owner_id, sha256) without blocking the Tokio async worker
         let existing = tokio::task::spawn_blocking({
             let db = self.db.clone();
             let h = sha256.clone();
-            move || db.get_by_sha256(&h)
+            let owner = uid.clone();
+            move || db.get_by_sha256_for_user(&h, &owner)
         })
         .await??;
         if let Some(existing) = existing {
@@ -238,9 +251,26 @@ impl MediaEngine {
             return Ok(existing);
         }
 
+        if let Some(quota) = quota_bytes {
+            let file_len = tokio::fs::metadata(&temp_path)
+                .await
+                .map(|m| m.len() as i64)
+                .unwrap_or(0);
+            let used = tokio::task::spawn_blocking({
+                let db = self.db.clone();
+                let owner = uid.clone();
+                move || db.get_user_used_bytes(&owner)
+            })
+            .await??;
+            if used.saturating_add(file_len) > quota {
+                let _ = tokio::fs::remove_file(&temp_path).await;
+                return Err(anyhow::anyhow!("Storage quota exceeded"));
+            }
+        }
+
         let safe_name = sanitize_filename(&original_filename);
         let now = TimeZone::UTC.to_datetime(Timestamp::now());
-        let rel_dir = format!("{:04}/{:02}", now.year(), now.month());
+        let rel_dir = format!("users/{}/{:04}/{:02}", uid, now.year(), now.month());
         let dest_dir = self.media_dir.join(&rel_dir);
         tokio::fs::create_dir_all(&dest_dir).await?;
 
@@ -270,16 +300,42 @@ impl MediaEngine {
         }
 
         let rel_path = format!("{}/{}", rel_dir, dest_name);
-        self.index_file_at(dest_path, rel_path, safe_name, sha256, kind, ext, owner_id)
-            .await
+        self.index_file_at(IndexFileArgs {
+            full_path: dest_path,
+            rel_path,
+            filename: safe_name,
+            sha256,
+            kind,
+            ext,
+            owner_id: Some(uid),
+        })
+        .await
     }
 
-    /// Index a file that already resides inside `media_dir`.
+    /// Index a file that already resides inside `media_dir/users/<user_id>/...`.
     pub async fn index_existing_file(&self, full_path: PathBuf) -> Result<Option<MediaItem>> {
         let rel_path = full_path
             .strip_prefix(&self.media_dir)?
             .to_string_lossy()
             .replace('\\', "/");
+
+        let mut parts = rel_path.splitn(3, '/');
+        let (Some("users"), Some(user_id), Some(_rest)) =
+            (parts.next(), parts.next(), parts.next())
+        else {
+            return Ok(None);
+        };
+        let owner_id = user_id.to_string();
+
+        let valid_user = tokio::task::spawn_blocking({
+            let db = self.db.clone();
+            let uid = owner_id.clone();
+            move || db.user_exists(&uid)
+        })
+        .await??;
+        if !valid_user {
+            return Ok(None);
+        }
 
         let existing_rel = tokio::task::spawn_blocking({
             let db = self.db.clone();
@@ -310,7 +366,8 @@ impl MediaEngine {
         let existing_sha = tokio::task::spawn_blocking({
             let db = self.db.clone();
             let h = sha256.clone();
-            move || db.get_by_sha256(&h)
+            let uid = owner_id.clone();
+            move || db.get_by_sha256_for_user(&h, &uid)
         })
         .await??;
         if let Some(existing) = existing_sha {
@@ -324,21 +381,29 @@ impl MediaEngine {
             .to_string();
 
         let item = self
-            .index_file_at(full_path, rel_path, filename, sha256, kind, ext, None)
+            .index_file_at(IndexFileArgs {
+                full_path,
+                rel_path,
+                filename,
+                sha256,
+                kind,
+                ext,
+                owner_id: Some(owner_id),
+            })
             .await?;
         Ok(Some(item))
     }
 
-    async fn index_file_at(
-        &self,
-        full_path: PathBuf,
-        rel_path: String,
-        filename: String,
-        sha256: String,
-        kind: MediaKind,
-        ext: String,
-        owner_id: Option<String>,
-    ) -> Result<MediaItem> {
+    async fn index_file_at(&self, args: IndexFileArgs) -> Result<MediaItem> {
+        let IndexFileArgs {
+            full_path,
+            rel_path,
+            filename,
+            sha256,
+            kind,
+            ext,
+            owner_id,
+        } = args;
         let _permit = self.thumb_semaphore.acquire().await?;
 
         let thumb_path = self.thumb_path(&sha256);
@@ -437,14 +502,22 @@ impl MediaEngine {
         Ok(item)
     }
 
-    /// Walk `media_dir` and index any new media files (coalesced via scan_lock).
+    /// Walk `media_dir/users` and index any new media files (coalesced via scan_lock).
     pub async fn scan_directory(&self) -> Result<usize> {
+        let users_dir = self.media_dir.join("users");
+        self.scan_root_path(users_dir).await
+    }
+
+    async fn scan_root_path(&self, dir: PathBuf) -> Result<usize> {
         let Ok(_guard) = self.scan_lock.try_lock() else {
             debug!("Directory scan already in progress, skipping duplicate trigger");
             return Ok(0);
         };
 
-        let dir = self.media_dir.clone();
+        if !tokio::fs::try_exists(&dir).await.unwrap_or(false) {
+            return Ok(0);
+        }
+
         let files: Vec<PathBuf> = tokio::task::spawn_blocking(move || {
             WalkDir::new(&dir)
                 .follow_links(false)
@@ -477,6 +550,69 @@ impl MediaEngine {
         info!("Directory scan complete ({} media files checked)", indexed);
         Ok(indexed)
     }
+
+    /// Moves legacy root-level `media_dir` folders into `media_dir/users/<user_id>/`
+    /// and updates `media_items.relative_path` in a single bulk SQL statement.
+    pub fn migrate_legacy_media_dir(&self, thumb_dir: &Path, temp_dir: &Path) -> Result<usize> {
+        let Some(owner_id) = self.db.resolve_legacy_owner_id()? else {
+            return Ok(0);
+        };
+        self.db.backfill_null_owners(&owner_id)?;
+
+        let user_root = self.media_dir.join("users").join(&owner_id);
+        std::fs::create_dir_all(&user_root)?;
+
+        let canon_thumb = std::fs::canonicalize(thumb_dir).ok();
+        let canon_temp = std::fs::canonicalize(temp_dir).ok();
+
+        for entry in std::fs::read_dir(&self.media_dir)? {
+            let entry = entry?;
+            let name = entry.file_name();
+            let name_str = name.to_string_lossy();
+            if name_str == "users" || name_str.starts_with('.') {
+                continue;
+            }
+            let src = entry.path();
+            if let Ok(canon_src) = std::fs::canonicalize(&src) {
+                if canon_thumb.as_ref() == Some(&canon_src)
+                    || canon_temp.as_ref() == Some(&canon_src)
+                {
+                    continue;
+                }
+            }
+            let dst = user_root.join(&name);
+            move_entry_into(&src, &dst)?;
+        }
+
+        let updated = self.db.rewrite_legacy_relative_paths(&owner_id)?;
+        if updated > 0 {
+            info!(
+                "Migrated {} legacy media paths into users/{}",
+                updated, owner_id
+            );
+        }
+        Ok(updated)
+    }
+
+    pub async fn remove_user_media_dir(&self, user_id: &str) {
+        let dir = self.media_dir.join("users").join(user_id);
+        let _ = tokio::fs::remove_dir_all(dir).await;
+    }
+}
+
+fn move_entry_into(src: &Path, dst: &Path) -> Result<()> {
+    if !dst.exists() {
+        std::fs::rename(src, dst)?;
+        return Ok(());
+    }
+    if src.is_dir() && dst.is_dir() {
+        for child in std::fs::read_dir(src)? {
+            let child = child?;
+            move_entry_into(&child.path(), &dst.join(child.file_name()))?;
+        }
+        let _ = std::fs::remove_dir(src);
+    }
+    Ok(())
 }
 
 pub fn mime_for_extension(ext: &str) -> &'static str {

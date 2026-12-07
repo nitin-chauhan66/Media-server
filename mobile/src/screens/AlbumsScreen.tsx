@@ -25,7 +25,7 @@ import {
   useTransferStatus,
 } from '../context/AppContext';
 import type { LuminaColors } from '../theme/tokens';
-import type { Album, MediaItem } from '../types/media';
+import type { Album, AlbumShareInfo, MediaItem, ShareLinkInfo } from '../types/media';
 
 type CollectionView =
   | { kind: 'favorites' }
@@ -62,7 +62,11 @@ const AlbumCard = React.memo<AlbumCardProps>(function AlbumCard({
   return (
     <FolderGridCard
       title={album.name}
-      subtitle={`${album.item_count} item${album.item_count === 1 ? '' : 's'}`}
+      subtitle={
+        album.is_shared
+          ? `${album.item_count} item${album.item_count === 1 ? '' : 's'} • Shared by @${album.owner_username || 'user'}`
+          : `${album.item_count} item${album.item_count === 1 ? '' : 's'}`
+      }
       cardWidth={cardWidth}
       isRightCol={isRightCol}
       coverUri={coverUrl}
@@ -145,7 +149,7 @@ const RenameAlbumModal = React.memo<{
 
 export const AlbumsScreen: React.FC = () => {
   const { colors } = useTheme();
-  const { client } = useAppAuth();
+  const { client, serverUrl } = useAppAuth();
   const { albums, favoriteMedia, videoMedia, trashedMedia } = useLibrary();
   const { syncing } = useTransferStatus();
   const { refreshLibrary, createAlbum, renameAlbum, deleteAlbum } = useAppActions();
@@ -163,6 +167,91 @@ export const AlbumsScreen: React.FC = () => {
   const [albumNameDraft, setAlbumNameDraft] = useState('');
   const [renameTarget, setRenameTarget] = useState<Album | null>(null);
   const [renameDraft, setRenameDraft] = useState('');
+  const [shareTarget, setShareTarget] = useState<Album | null>(null);
+  const [albumShares, setAlbumShares] = useState<AlbumShareInfo[]>([]);
+  const [shareLinks, setShareLinks] = useState<ShareLinkInfo[]>([]);
+  const [shareUsername, setShareUsername] = useState('');
+  const [shareBusy, setShareBusy] = useState(false);
+  const [shareError, setShareError] = useState<string | null>(null);
+
+  const openShareModal = useCallback(
+    async (album: Album) => {
+      setShareTarget(album);
+      setShareUsername('');
+      setShareError(null);
+      try {
+        const [shares, links] = await Promise.all([
+          client.listAlbumShares(album.id),
+          client.listShareLinks(album.id),
+        ]);
+        setAlbumShares(shares);
+        setShareLinks(links);
+      } catch (err) {
+        setAlbumShares([]);
+        setShareLinks([]);
+        setShareError(err instanceof Error ? err.message : 'Unable to load sharing settings');
+      }
+    },
+    [client],
+  );
+
+  const handleAddShare = useCallback(async () => {
+    if (!shareTarget || !shareUsername.trim() || shareBusy) return;
+    setShareBusy(true);
+    setShareError(null);
+    try {
+      await client.addAlbumShare(shareTarget.id, shareUsername.trim());
+      setShareUsername('');
+      const shares = await client.listAlbumShares(shareTarget.id);
+      setAlbumShares(shares);
+    } catch (err) {
+      setShareError(err instanceof Error ? err.message : 'Unable to share');
+    } finally {
+      setShareBusy(false);
+    }
+  }, [client, shareTarget, shareUsername, shareBusy]);
+
+  const handleRemoveShare = useCallback(
+    async (userId: string) => {
+      if (!shareTarget || shareBusy) return;
+      setShareBusy(true);
+      setShareError(null);
+      try {
+        await client.removeAlbumShare(shareTarget.id, userId);
+        setAlbumShares((prev) => prev.filter((s) => s.user_id !== userId));
+      } catch (err) {
+        setShareError(err instanceof Error ? err.message : 'Unable to remove share');
+      } finally {
+        setShareBusy(false);
+      }
+    },
+    [client, shareTarget, shareBusy],
+  );
+
+  const handleCreateShareLink = useCallback(async () => {
+    if (!shareTarget || shareBusy) return;
+    setShareBusy(true);
+    setShareError(null);
+    try {
+      const link = await client.createShareLink(shareTarget.id);
+      setShareLinks((prev) => [link, ...prev]);
+      const url = serverUrl ? `${serverUrl}/?share=${link.token}` : link.token;
+      Alert.alert('Public Share Link', url);
+    } catch (err) {
+      setShareError(err instanceof Error ? err.message : 'Unable to create link');
+    } finally {
+      setShareBusy(false);
+    }
+  }, [client, shareTarget, serverUrl, shareBusy]);
+
+  const handleDeleteShareLink = useCallback(
+    async (linkId: string) => {
+      if (!shareTarget) return;
+      await client.deleteShareLink(shareTarget.id, linkId);
+      setShareLinks((prev) => prev.filter((l) => l.id !== linkId));
+    },
+    [client, shareTarget],
+  );
 
   const authHeaders = useMemo(() => client.getAuthHeaders(), [client]);
   const cardWidth = Math.floor((screenWidth - 32 - 12) / 2);
@@ -388,25 +477,38 @@ export const AlbumsScreen: React.FC = () => {
             {title}
           </Text>
           {activeView.kind === 'album' ? (
-            <View style={styles.subActions}>
-              <Pressable
-                onPress={() => {
-                  setRenameTarget(activeView.album);
-                  setRenameDraft(activeView.album.name);
-                }}
-                style={styles.subActionBtn}
-                hitSlop={8}
-              >
-                <MaterialIcons name="edit" size={20} color={colors.onSurfaceVariant} />
-              </Pressable>
-              <Pressable
-                onPress={() => handleDeleteAlbum(activeView.album)}
-                style={styles.subActionBtn}
-                hitSlop={8}
-              >
-                <MaterialIcons name="delete-outline" size={21} color={colors.error} />
-              </Pressable>
-            </View>
+            activeView.album.is_shared ? (
+              <Text style={{ color: colors.onSurfaceVariant, fontSize: 12, paddingRight: 8 }}>
+                Shared
+              </Text>
+            ) : (
+              <View style={styles.subActions}>
+                <Pressable
+                  onPress={() => openShareModal(activeView.album)}
+                  style={styles.subActionBtn}
+                  hitSlop={8}
+                >
+                  <MaterialIcons name="share" size={20} color={colors.primary} />
+                </Pressable>
+                <Pressable
+                  onPress={() => {
+                    setRenameTarget(activeView.album);
+                    setRenameDraft(activeView.album.name);
+                  }}
+                  style={styles.subActionBtn}
+                  hitSlop={8}
+                >
+                  <MaterialIcons name="edit" size={20} color={colors.onSurfaceVariant} />
+                </Pressable>
+                <Pressable
+                  onPress={() => handleDeleteAlbum(activeView.album)}
+                  style={styles.subActionBtn}
+                  hitSlop={8}
+                >
+                  <MaterialIcons name="delete-outline" size={21} color={colors.error} />
+                </Pressable>
+              </View>
+            )
           ) : (
             <View style={{ width: 40 }} />
           )}
@@ -476,6 +578,103 @@ export const AlbumsScreen: React.FC = () => {
           onSubmit={handleRenameAlbum}
           colors={colors}
         />
+
+        <Modal
+          visible={shareTarget !== null}
+          transparent
+          animationType="fade"
+          onRequestClose={() => setShareTarget(null)}
+        >
+          <KeyboardAvoidingView
+            behavior={Platform.OS === 'ios' ? 'padding' : 'height'}
+            style={styles.keyboardAvoider}
+          >
+            <Pressable
+              style={[styles.modalBackdrop, { backgroundColor: colors.scrim }]}
+              onPress={() => setShareTarget(null)}
+            >
+              <Pressable
+                style={[styles.dialog, { backgroundColor: colors.surface }]}
+                onPress={(e) => e.stopPropagation()}
+              >
+                <Text style={[styles.dialogTitle, { color: colors.onSurface }]}>
+                  Share "{shareTarget?.name}"
+                </Text>
+                {shareError ? (
+                  <Text selectable style={{ color: colors.error, fontSize: 12, marginBottom: 8 }}>
+                    {shareError}
+                  </Text>
+                ) : null}
+                <View style={{ flexDirection: 'row', gap: 8, marginBottom: 12 }}>
+                  <TextInput
+                    value={shareUsername}
+                    onChangeText={setShareUsername}
+                    placeholder="Username"
+                    placeholderTextColor={colors.outline}
+                    autoCapitalize="none"
+                    autoCorrect={false}
+                    style={[
+                      styles.dialogInput,
+                      { flex: 1, marginBottom: 0, color: colors.onSurface, borderColor: colors.outlineVariant },
+                    ]}
+                  />
+                  <Pressable
+                    onPress={handleAddShare}
+                    disabled={shareBusy}
+                    style={[styles.dialogPrimary, { backgroundColor: colors.primary }]}
+                  >
+                    <Text style={{ color: colors.onPrimary, fontWeight: '600' }}>
+                      {shareBusy ? '...' : 'Add'}
+                    </Text>
+                  </Pressable>
+                </View>
+
+                {albumShares.map((s) => (
+                  <View
+                    key={s.user_id}
+                    style={{ flexDirection: 'row', justifyContent: 'space-between', paddingVertical: 4 }}
+                  >
+                    <Text style={{ color: colors.onSurface }}>@{s.username}</Text>
+                    <Pressable onPress={() => handleRemoveShare(s.user_id)}>
+                      <Text style={{ color: colors.error, fontWeight: '600', fontSize: 12 }}>Remove</Text>
+                    </Pressable>
+                  </View>
+                ))}
+
+                <View style={{ marginTop: 12, gap: 6 }}>
+                  <Pressable
+                    onPress={handleCreateShareLink}
+                    disabled={shareBusy}
+                    style={[styles.dialogPrimary, { backgroundColor: colors.surfaceContainer, alignItems: 'center' }]}
+                  >
+                    <Text style={{ color: colors.primary, fontWeight: '600' }}>
+                      {shareBusy ? 'Creating...' : 'Create public link'}
+                    </Text>
+                  </Pressable>
+                  {shareLinks.map((l) => (
+                    <View
+                      key={l.id}
+                      style={{ flexDirection: 'row', justifyContent: 'space-between', paddingVertical: 4 }}
+                    >
+                      <Text selectable style={{ color: colors.onSurfaceVariant, fontSize: 12 }} numberOfLines={1}>
+                        Link {l.token.slice(0, 12)}...
+                      </Text>
+                      <Pressable onPress={() => handleDeleteShareLink(l.id)}>
+                        <Text style={{ color: colors.error, fontWeight: '600', fontSize: 12 }}>Revoke</Text>
+                      </Pressable>
+                    </View>
+                  ))}
+                </View>
+
+                <View style={styles.dialogActions}>
+                  <Pressable onPress={() => setShareTarget(null)} style={styles.dialogBtn}>
+                    <Text style={{ color: colors.onSurfaceVariant, fontWeight: '600' }}>Close</Text>
+                  </Pressable>
+                </View>
+              </Pressable>
+            </Pressable>
+          </KeyboardAvoidingView>
+        </Modal>
       </View>
     );
   }

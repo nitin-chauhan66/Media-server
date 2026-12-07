@@ -24,7 +24,7 @@ import {
   useTheme,
   useTransferStatus,
 } from '../context/AppContext';
-import type { GridDensity, ThemePreference } from '../types/media';
+import type { GridDensity, InviteInfo, ThemePreference, UserInfo } from '../types/media';
 import { formatBytes, formatFullDateTime } from '../utils/format';
 
 interface SettingsModalProps {
@@ -34,12 +34,20 @@ interface SettingsModalProps {
 
 export const SettingsModal: React.FC<SettingsModalProps> = ({ visible, onClose }) => {
   const { colors, themePref, setThemePref } = useTheme();
-  const { user, serverUrl, client } = useAppAuth();
+  const { user, serverUrl, client, savedAccounts } = useAppAuth();
   const { gridColumns, setGridColumns } = useLibrary();
   const { backupSettings, systemSpecs } = useTransferStatus();
   const backupProgress = useBackupProgress();
-  const { updateBackupSettings, triggerBackup, refreshSpecs, refreshLibrary, updateServerUrl, signOut } =
-    useAppActions();
+  const {
+    updateBackupSettings,
+    triggerBackup,
+    refreshSpecs,
+    refreshLibrary,
+    updateServerUrl,
+    signOut,
+    switchAccount,
+    removeSavedAccount,
+  } = useAppActions();
   const insets = useSafeAreaInsets();
 
   const [scanningServer, setScanningServer] = useState(false);
@@ -51,12 +59,47 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({ visible, onClose }
   const [currentPw, setCurrentPw] = useState('');
   const [newPw, setNewPw] = useState('');
   const [pwBusy, setPwBusy] = useState(false);
+  const [adminUsers, setAdminUsers] = useState<UserInfo[]>([]);
+  const [usersLoading, setUsersLoading] = useState(false);
+  const [newUsername, setNewUsername] = useState('');
+  const [newUserDisplayName, setNewUserDisplayName] = useState('');
+  const [newUserPw, setNewUserPw] = useState('');
+  const [newUserIsAdmin, setNewUserIsAdmin] = useState(false);
+  const [newUserQuotaGb, setNewUserQuotaGb] = useState('');
+  const [userBusy, setUserBusy] = useState(false);
+  const [adminInvites, setAdminInvites] = useState<InviteInfo[]>([]);
+  const [inviteBusy, setInviteBusy] = useState(false);
+  const [allowRegistration, setAllowRegistration] = useState(false);
+  const [regToggleBusy, setRegToggleBusy] = useState(false);
+  const [switchingId, setSwitchingId] = useState<string | null>(null);
+
+  const loadAdminUsers = async () => {
+    if (!user?.is_admin) return;
+    setUsersLoading(true);
+    try {
+      const [list, invites, status] = await Promise.all([
+        client.listUsers(),
+        client.listInvites(),
+        client.authStatus(),
+      ]);
+      setAdminUsers(list);
+      setAdminInvites(invites);
+      setAllowRegistration(!!status.allow_registration);
+    } catch {
+      // Ignore transient fetch errors
+    } finally {
+      setUsersLoading(false);
+    }
+  };
 
   useEffect(() => {
     if (visible) {
       refreshSpecs();
+      if (user?.is_admin) {
+        loadAdminUsers();
+      }
     }
-  }, [visible, refreshSpecs]);
+  }, [visible, refreshSpecs, user?.is_admin]);
 
   const handleSaveServerUrl = async () => {
     setServerBusy(true);
@@ -113,6 +156,131 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({ visible, onClose }
     }
   };
 
+  const handleCreateUser = async () => {
+    const clean = newUsername.trim();
+    if (clean.length < 3) {
+      Alert.alert('Invalid username', 'Username must be at least 3 characters.');
+      return;
+    }
+    if (newUserPw.length < 6) {
+      Alert.alert('Weak password', 'Password must be at least 6 characters.');
+      return;
+    }
+    setUserBusy(true);
+    const parsedQuota = parseFloat(newUserQuotaGb.trim() || '0');
+    const quotaBytes =
+      !Number.isNaN(parsedQuota) && parsedQuota > 0
+        ? Math.round(parsedQuota * 1073741824)
+        : undefined;
+    try {
+      await client.createUser({
+        username: clean,
+        password: newUserPw,
+        displayName: newUserDisplayName.trim() || undefined,
+        isAdmin: newUserIsAdmin,
+        quotaBytes,
+      });
+      setNewUsername('');
+      setNewUserDisplayName('');
+      setNewUserPw('');
+      setNewUserQuotaGb('');
+      setNewUserIsAdmin(false);
+      await loadAdminUsers();
+      Alert.alert('User created', `Account "${clean}" is ready.`);
+    } catch (err) {
+      Alert.alert('Create failed', err instanceof Error ? err.message : 'Unable to create user');
+    } finally {
+      setUserBusy(false);
+    }
+  };
+
+  const handleToggleAllowRegistration = async (next: boolean) => {
+    if (regToggleBusy) return;
+    setRegToggleBusy(true);
+    setAllowRegistration(next);
+    try {
+      const res = await client.updateAuthSettings(next);
+      setAllowRegistration(res.allow_registration);
+    } catch (err) {
+      setAllowRegistration(!next);
+      Alert.alert(
+        'Update failed',
+        err instanceof Error ? err.message : 'Unable to update registration setting',
+      );
+    } finally {
+      setRegToggleBusy(false);
+    }
+  };
+
+  const handleCreateInvite = async () => {
+    if (inviteBusy) return;
+    setInviteBusy(true);
+    try {
+      const res = await client.createInvite({ expiresHours: 72 });
+      await loadAdminUsers();
+      Alert.alert('Invite Token Created (72h)', res.token);
+    } catch (err) {
+      Alert.alert('Invite failed', err instanceof Error ? err.message : 'Unable to create invite');
+    } finally {
+      setInviteBusy(false);
+    }
+  };
+
+  const handleRevokeInvite = async (inviteId: string) => {
+    try {
+      await client.deleteInvite(inviteId);
+      await loadAdminUsers();
+    } catch (err) {
+      Alert.alert('Revoke failed', err instanceof Error ? err.message : 'Unable to revoke invite');
+    }
+  };
+
+  const handleSwitchAccount = async (profileId: string) => {
+    setSwitchingId(profileId);
+    try {
+      await switchAccount(profileId);
+      onClose();
+    } catch (err) {
+      Alert.alert('Switch failed', err instanceof Error ? err.message : 'Unable to switch account');
+    } finally {
+      setSwitchingId(null);
+    }
+  };
+
+  const handleToggleUserRole = async (target: UserInfo) => {
+    try {
+      await client.updateUser(target.id, { isAdmin: !target.is_admin });
+      await loadAdminUsers();
+    } catch (err) {
+      Alert.alert('Update failed', err instanceof Error ? err.message : 'Unable to update role');
+    }
+  };
+
+  const handleDeleteUser = (target: UserInfo) => {
+    Alert.alert(
+      `Delete ${target.username}?`,
+      'This permanently deletes their account, albums, and all uploaded media.',
+      [
+        { text: 'Cancel', style: 'cancel' },
+        {
+          text: 'Delete',
+          style: 'destructive',
+          onPress: async () => {
+            try {
+              await client.deleteUser(target.id);
+              await loadAdminUsers();
+            } catch (err) {
+              Alert.alert(
+                'Delete failed',
+                err instanceof Error ? err.message : 'Unable to delete user',
+              );
+            }
+          },
+        },
+      ],
+    );
+  };
+
   const handleSignOut = () => {
     Alert.alert('Sign out?', 'Cached metadata will be cleared from this device.', [
       { text: 'Cancel', style: 'cancel' },
@@ -166,7 +334,11 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({ visible, onClose }
                 <Text style={[styles.accountName, { color: colors.onSurface }]}>
                   {user?.display_name || user?.username}
                 </Text>
-                <Text style={[styles.accountSub, { color: colors.onSurfaceVariant }]} numberOfLines={1}>
+                <Text
+                  selectable
+                  style={[styles.accountSub, { color: colors.onSurfaceVariant }]}
+                  numberOfLines={1}
+                >
                   @{user?.username} {user?.is_admin ? '• Admin' : ''} • {serverUrl}
                 </Text>
               </View>
@@ -463,10 +635,17 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({ visible, onClose }
                   {systemSpecs.device.disk_available_gb} GB • FFmpeg:{' '}
                   {systemSpecs.device.ffmpeg_available ? 'Yes' : 'No'}
                 </Text>
-                <Text style={[styles.rowSub, { color: colors.onSurfaceVariant, marginTop: 4 }]}>
+                <Text
+                  selectable
+                  style={[
+                    styles.rowSub,
+                    { color: colors.onSurfaceVariant, marginTop: 4, fontVariant: ['tabular-nums'] },
+                  ]}
+                >
                   Library: {systemSpecs.library.total_photos} photos,{' '}
                   {systemSpecs.library.total_videos} videos (
-                  {formatBytes(systemSpecs.library.total_size_bytes)})
+                  {formatBytes(systemSpecs.library.total_size_bytes)}
+                  {user?.quota_bytes ? ` / ${formatBytes(user.quota_bytes)} quota` : ''})
                 </Text>
 
                 {user?.is_admin ? (
@@ -490,6 +669,50 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({ visible, onClose }
                     )}
                   </Pressable>
                 ) : null}
+              </View>
+            </>
+          ) : null}
+
+          {/* Saved Accounts Switcher */}
+          {savedAccounts.length > 0 ? (
+            <>
+              <Text style={[styles.sectionLabel, { color: colors.primary }]}>Accounts</Text>
+              <View style={[styles.card, { backgroundColor: colors.surfaceContainer, gap: 10 }]}>
+                {savedAccounts.map((acc) => {
+                  const isCurrent = acc.serverUrl === serverUrl && acc.user.id === user?.id;
+                  return (
+                    <View
+                      key={acc.id}
+                      style={{ flexDirection: 'row', alignItems: 'center', justifyContent: 'space-between', gap: 10 }}
+                    >
+                      <View style={{ flex: 1 }}>
+                        <Text style={[styles.rowTitle, { color: colors.onSurface }]} numberOfLines={1}>
+                          {acc.user.display_name || acc.user.username} (@{acc.user.username})
+                        </Text>
+                        <Text style={[styles.rowSub, { color: colors.onSurfaceVariant }]} numberOfLines={1}>
+                          {acc.serverUrl}
+                        </Text>
+                      </View>
+                      {isCurrent ? (
+                        <Text style={{ color: colors.primary, fontWeight: '600', fontSize: 12 }}>Active</Text>
+                      ) : (
+                        <View style={{ flexDirection: 'row', gap: 10, alignItems: 'center' }}>
+                          <Pressable
+                            onPress={() => handleSwitchAccount(acc.id)}
+                            disabled={switchingId === acc.id}
+                          >
+                            <Text style={{ color: colors.primary, fontWeight: '600', fontSize: 12 }}>
+                              {switchingId === acc.id ? 'Switching...' : 'Switch'}
+                            </Text>
+                          </Pressable>
+                          <Pressable onPress={() => removeSavedAccount(acc.id)}>
+                            <Text style={{ color: colors.error, fontWeight: '600', fontSize: 12 }}>Remove</Text>
+                          </Pressable>
+                        </View>
+                      )}
+                    </View>
+                  );
+                })}
               </View>
             </>
           ) : null}
@@ -545,6 +768,160 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({ visible, onClose }
               </Pressable>
             )}
           </View>
+
+          {user?.is_admin ? (
+            <>
+              <Text style={[styles.sectionLabel, { color: colors.primary }]}>Users (Admin)</Text>
+              <View style={[styles.card, { backgroundColor: colors.surfaceContainer, gap: 10 }]}>
+                {usersLoading ? (
+                  <ActivityIndicator size="small" color={colors.primary} />
+                ) : (
+                  adminUsers.map((u) => (
+                    <View
+                      key={u.id}
+                      style={{
+                        flexDirection: 'row',
+                        alignItems: 'center',
+                        justifyContent: 'space-between',
+                        paddingVertical: 6,
+                      }}
+                    >
+                      <View style={{ flex: 1 }}>
+                        <Text style={[styles.rowTitle, { color: colors.onSurface }]}>
+                          {u.display_name ? `${u.display_name} (@${u.username})` : u.username}
+                        </Text>
+                        <Text style={[styles.rowSub, { color: colors.onSurfaceVariant }]}>
+                          {u.is_admin ? 'Administrator' : 'Member'}
+                          {u.quota_bytes ? ` • ${formatBytes(u.quota_bytes)} quota` : ''}
+                        </Text>
+                      </View>
+                      {u.id !== user.id ? (
+                        <View style={{ flexDirection: 'row', gap: 12 }}>
+                          <Pressable onPress={() => handleToggleUserRole(u)}>
+                            <Text style={{ color: colors.primary, fontWeight: '600', fontSize: 12 }}>
+                              {u.is_admin ? 'Demote' : 'Make Admin'}
+                            </Text>
+                          </Pressable>
+                          <Pressable onPress={() => handleDeleteUser(u)}>
+                            <Text style={{ color: colors.error, fontWeight: '600', fontSize: 12 }}>
+                              Delete
+                            </Text>
+                          </Pressable>
+                        </View>
+                      ) : (
+                        <Text style={{ color: colors.onSurfaceVariant, fontSize: 12 }}>You</Text>
+                      )}
+                    </View>
+                  ))
+                )}
+
+                <View style={[styles.divider, { backgroundColor: colors.outlineVariant }]} />
+                <View style={styles.switchRow}>
+                  <View style={{ flex: 1 }}>
+                    <Text style={[styles.rowTitle, { color: colors.onSurface }]}>
+                      Open self-registration
+                    </Text>
+                    <Text style={[styles.rowSub, { color: colors.onSurfaceVariant }]}>
+                      Allow anyone to register without an invite code
+                    </Text>
+                  </View>
+                  <Switch
+                    value={allowRegistration}
+                    disabled={regToggleBusy}
+                    onValueChange={handleToggleAllowRegistration}
+                    trackColor={{ false: colors.outlineVariant, true: colors.primary }}
+                  />
+                </View>
+
+                <View style={[styles.divider, { backgroundColor: colors.outlineVariant }]} />
+                <Text style={[styles.rowTitle, { color: colors.onSurface }]}>Add User</Text>
+                <TextInput
+                  value={newUsername}
+                  onChangeText={setNewUsername}
+                  placeholder="Username (min 3 chars)"
+                  placeholderTextColor={colors.outline}
+                  autoCapitalize="none"
+                  autoCorrect={false}
+                  style={[
+                    styles.input,
+                    { color: colors.onSurface, borderColor: colors.outlineVariant, backgroundColor: colors.surface },
+                  ]}
+                />
+                <TextInput
+                  value={newUserDisplayName}
+                  onChangeText={setNewUserDisplayName}
+                  placeholder="Display name (optional)"
+                  placeholderTextColor={colors.outline}
+                  style={[
+                    styles.input,
+                    { color: colors.onSurface, borderColor: colors.outlineVariant, backgroundColor: colors.surface },
+                  ]}
+                />
+                <TextInput
+                  value={newUserPw}
+                  onChangeText={setNewUserPw}
+                  placeholder="Password (min 6 chars)"
+                  placeholderTextColor={colors.outline}
+                  secureTextEntry
+                  style={[
+                    styles.input,
+                    { color: colors.onSurface, borderColor: colors.outlineVariant, backgroundColor: colors.surface },
+                  ]}
+                />
+                <TextInput
+                  value={newUserQuotaGb}
+                  onChangeText={setNewUserQuotaGb}
+                  placeholder="Storage quota GB (optional)"
+                  placeholderTextColor={colors.outline}
+                  keyboardType="decimal-pad"
+                  style={[
+                    styles.input,
+                    { color: colors.onSurface, borderColor: colors.outlineVariant, backgroundColor: colors.surface },
+                  ]}
+                />
+                <View style={styles.switchRow}>
+                  <Text style={[styles.rowSub, { color: colors.onSurface }]}>Administrator</Text>
+                  <Switch
+                    value={newUserIsAdmin}
+                    onValueChange={setNewUserIsAdmin}
+                    trackColor={{ false: colors.outlineVariant, true: colors.primary }}
+                  />
+                </View>
+                <Pressable
+                  onPress={handleCreateUser}
+                  disabled={userBusy}
+                  style={[styles.pillBtn, { backgroundColor: colors.primary, alignSelf: 'flex-end' }]}
+                >
+                  <Text style={[styles.pillBtnText, { color: colors.onPrimary }]}>
+                    {userBusy ? 'Creating...' : 'Create User'}
+                  </Text>
+                </Pressable>
+
+                <View style={[styles.divider, { backgroundColor: colors.outlineVariant }]} />
+                <View style={{ flexDirection: 'row', justifyContent: 'space-between', alignItems: 'center' }}>
+                  <Text style={[styles.rowTitle, { color: colors.onSurface }]}>Invite Tokens</Text>
+                  <Pressable onPress={handleCreateInvite} disabled={inviteBusy}>
+                    <Text style={{ color: colors.primary, fontWeight: '600', fontSize: 13 }}>
+                      {inviteBusy ? 'Generating...' : '+ Generate'}
+                    </Text>
+                  </Pressable>
+                </View>
+                {adminInvites.map((inv) => (
+                  <View
+                    key={inv.id}
+                    style={{ flexDirection: 'row', justifyContent: 'space-between', alignItems: 'center' }}
+                  >
+                    <Text style={[styles.rowSub, { color: colors.onSurfaceVariant }]}>
+                      Expires {inv.expires_at.slice(0, 10)}
+                    </Text>
+                    <Pressable onPress={() => handleRevokeInvite(inv.id)}>
+                      <Text style={{ color: colors.error, fontWeight: '600', fontSize: 12 }}>Revoke</Text>
+                    </Pressable>
+                  </View>
+                ))}
+              </View>
+            </>
+          ) : null}
 
           <Pressable
             onPress={handleSignOut}

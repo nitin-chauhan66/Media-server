@@ -23,7 +23,9 @@ export const AuthScreen: React.FC = () => {
   const insets = useSafeAreaInsets();
 
   const [serverInput, setServerInput] = useState(initialUrl ?? '');
-  const [step, setStep] = useState<'server' | 'login' | 'setup'>('server');
+  const [step, setStep] = useState<'server' | 'login' | 'setup' | 'register'>('server');
+  const [allowRegistration, setAllowRegistration] = useState(false);
+  const [inviteToken, setInviteToken] = useState('');
   const [username, setUsername] = useState('');
   const [password, setPassword] = useState('');
   const [displayName, setDisplayName] = useState('');
@@ -44,6 +46,7 @@ export const AuthScreen: React.FC = () => {
       await probe.health();
       const status = await probe.authStatus();
       setServerInput(norm);
+      setAllowRegistration(!!status.allow_registration);
       setStep(status.needs_setup ? 'setup' : 'login');
     } catch (err) {
       setError(
@@ -66,6 +69,10 @@ export const AuthScreen: React.FC = () => {
       setError('Password must be at least 6 characters.');
       return;
     }
+    if (step === 'register' && !allowRegistration && !inviteToken.trim()) {
+      setError('Invite code is required.');
+      return;
+    }
     setBusy(true);
     setError(null);
     try {
@@ -74,7 +81,14 @@ export const AuthScreen: React.FC = () => {
       const res =
         step === 'setup'
           ? await client.setup(cleanUser, password, displayName.trim() || undefined)
-          : await client.login(cleanUser, password);
+          : step === 'register'
+            ? await client.register(
+                inviteToken.trim() || undefined,
+                cleanUser,
+                password,
+                displayName.trim() || undefined,
+              )
+            : await client.login(cleanUser, password);
 
       await connectAndSignIn({
         serverUrl: norm,
@@ -147,7 +161,7 @@ export const AuthScreen: React.FC = () => {
               {error ? (
                 <View style={[styles.errBox, { backgroundColor: colors.errorContainer }]}>
                   <MaterialIcons name="error-outline" size={18} color={colors.onErrorContainer} />
-                  <Text style={[styles.errText, { color: colors.onErrorContainer }]}>{error}</Text>
+                  <Text selectable style={[styles.errText, { color: colors.onErrorContainer }]}>{error}</Text>
                 </View>
               ) : null}
 
@@ -175,6 +189,7 @@ export const AuthScreen: React.FC = () => {
                 >
                   <MaterialIcons name="dns" size={15} color={colors.primary} />
                   <Text
+                    selectable
                     style={[styles.serverChipText, { color: colors.onSurface }]}
                     numberOfLines={1}
                   >
@@ -185,13 +200,43 @@ export const AuthScreen: React.FC = () => {
               </View>
 
               <Text style={[styles.cardTitle, { color: colors.onSurface }]}>
-                {step === 'setup' ? 'Create administrator account' : 'Sign in'}
+                {step === 'setup'
+                  ? 'Create administrator account'
+                  : step === 'register'
+                    ? (allowRegistration ? 'Create account' : 'Create invited account')
+                    : 'Sign in'}
               </Text>
               <Text style={[styles.cardDesc, { color: colors.onSurfaceVariant }]}>
                 {step === 'setup'
                   ? 'First-run setup: create your primary account on this server.'
-                  : 'Sign in with your Lumina Photos account.'}
+                  : step === 'register'
+                    ? (allowRegistration
+                        ? 'Choose a username and password to create your account.'
+                        : 'Enter your invite code and choose your credentials.')
+                    : 'Sign in with your Lumina Photos account.'}
               </Text>
+
+              {step === 'register' && !allowRegistration ? (
+                <>
+                  <Text style={[styles.label, { color: colors.onSurfaceVariant }]}>Invite code</Text>
+                  <TextInput
+                    value={inviteToken}
+                    onChangeText={setInviteToken}
+                    placeholder="Paste invite token"
+                    placeholderTextColor={colors.outline}
+                    autoCapitalize="none"
+                    autoCorrect={false}
+                    style={[
+                      styles.input,
+                      {
+                        color: colors.onSurface,
+                        backgroundColor: colors.surfaceLow,
+                        borderColor: colors.outlineVariant,
+                      },
+                    ]}
+                  />
+                </>
+              ) : null}
 
               <Text style={[styles.label, { color: colors.onSurfaceVariant }]}>Username</Text>
               <TextInput
@@ -211,7 +256,7 @@ export const AuthScreen: React.FC = () => {
                 ]}
               />
 
-              {step === 'setup' ? (
+              {step === 'setup' || step === 'register' ? (
                 <>
                   <Text style={[styles.label, { color: colors.onSurfaceVariant }]}>
                     Display name (optional)
@@ -269,7 +314,7 @@ export const AuthScreen: React.FC = () => {
               {error ? (
                 <View style={[styles.errBox, { backgroundColor: colors.errorContainer }]}>
                   <MaterialIcons name="error-outline" size={18} color={colors.onErrorContainer} />
-                  <Text style={[styles.errText, { color: colors.onErrorContainer }]}>{error}</Text>
+                  <Text selectable style={[styles.errText, { color: colors.onErrorContainer }]}>{error}</Text>
                 </View>
               ) : null}
 
@@ -282,10 +327,28 @@ export const AuthScreen: React.FC = () => {
                   <ActivityIndicator color={colors.onPrimary} />
                 ) : (
                   <Text style={[styles.primaryBtnText, { color: colors.onPrimary }]}>
-                    {step === 'setup' ? 'Create Account' : 'Sign In'}
+                    {step === 'setup' || step === 'register' ? 'Create Account' : 'Sign In'}
                   </Text>
                 )}
               </Pressable>
+
+              {step !== 'setup' ? (
+                <Pressable
+                  onPress={() => {
+                    setError(null);
+                    setStep(step === 'register' ? 'login' : 'register');
+                  }}
+                  style={{ alignItems: 'center', paddingTop: 12 }}
+                >
+                  <Text style={{ color: colors.primary, fontWeight: '600', fontSize: 13 }}>
+                    {step === 'register'
+                      ? 'Already have an account? Sign in'
+                      : (allowRegistration
+                          ? 'Create an account'
+                          : 'Have an invite code? Create account')}
+                  </Text>
+                </Pressable>
+              ) : null}
             </>
           )}
         </View>

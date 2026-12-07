@@ -6,16 +6,18 @@ use crate::db::Database;
 use crate::hardware::DeviceProfile;
 use crate::media::{MediaEngine, ThumbSize};
 use crate::models::{
-    AlbumItemsRequest, BatchMediaRequest, ChangePasswordRequest, CheckHashesRequest,
-    CheckHashesResponse, CreateAlbumRequest, CreateUserRequest, LoginRequest, MediaQuery,
-    MediaSyncQuery, SetupRequest, ThumbSizeQuery, UpdateAlbumRequest, UpdateMediaRequest,
+    AlbumItemsRequest, AuthSettingsRequest, BatchMediaRequest, ChangePasswordRequest,
+    CheckHashesRequest, CheckHashesResponse, CreateAlbumRequest, CreateInviteRequest,
+    CreateShareLinkRequest, CreateUserRequest, LoginRequest, MediaItem, MediaQuery,
+    MediaSyncQuery, RegisterRequest, SetupRequest, ShareAlbumRequest, ThumbSizeQuery,
+    UpdateAlbumRequest, UpdateMediaRequest, UpdateUserRequest,
 };
 use axum::{
     body::Body,
     extract::{DefaultBodyLimit, Multipart, Path, Query, State},
     http::{header, HeaderMap, HeaderValue, Method, StatusCode},
     response::{Html, IntoResponse, Response},
-    routing::{delete, get, post},
+    routing::{delete, get, patch, post},
     Json, Router,
 };
 use jiff::{SignedDuration, Timestamp};
@@ -111,12 +113,30 @@ pub fn build_router(state: Arc<AppState>) -> Router {
         .route("/api/health", get(health_check))
         // Authentication routes
         .route("/api/auth/status", get(auth_status))
+        .route("/api/auth/settings", patch(update_auth_settings))
         .route("/api/auth/setup", post(auth_setup))
+        .route("/api/auth/register", post(auth_register))
         .route("/api/auth/login", post(auth_login))
         .route("/api/auth/logout", post(auth_logout))
         .route("/api/auth/me", get(auth_me))
         .route("/api/auth/password", post(auth_change_password))
         .route("/api/auth/users", get(list_users).post(create_user))
+        .route(
+            "/api/auth/users/:id",
+            patch(update_user).delete(delete_user),
+        )
+        .route("/api/auth/invites", get(list_invites).post(create_invite))
+        .route("/api/auth/invites/:id", delete(delete_invite))
+        // Public read-only share routes
+        .route("/api/share/:token", get(get_public_share))
+        .route(
+            "/api/share/:token/media/:media_id/thumb",
+            get(serve_public_share_thumb),
+        )
+        .route(
+            "/api/share/:token/media/:media_id/file",
+            get(stream_public_share_file),
+        )
         // Protected media & system routes
         .route("/api/system/specs", get(system_specs))
         .route("/api/media", get(list_media))
@@ -142,6 +162,22 @@ pub fn build_router(state: Arc<AppState>) -> Router {
         .route(
             "/api/albums/:id/items/:media_id",
             delete(remove_album_item),
+        )
+        .route(
+            "/api/albums/:id/shares",
+            get(list_album_shares).post(add_album_share),
+        )
+        .route(
+            "/api/albums/:id/shares/:user_id",
+            delete(remove_album_share),
+        )
+        .route(
+            "/api/albums/:id/share-links",
+            get(list_share_links).post(create_share_link),
+        )
+        .route(
+            "/api/albums/:id/share-links/:link_id",
+            delete(delete_share_link),
         );
 
     let router = if allowed_origins.is_empty() {
@@ -298,7 +334,8 @@ fn render_pinwheel_png(size: u32) -> Vec<u8> {
     let cy = s * 0.5;
     let r = s * 0.19;
 
-    let petals: [(f32, f32, [u8; 4], fn(f32, f32) -> bool); 4] = [
+    type PetalSpec = (f32, f32, [u8; 4], fn(f32, f32) -> bool);
+    let petals: [PetalSpec; 4] = [
         (cx, cy - r, [234, 67, 53, 255], |dx, _dy| dx >= 0.0),
         (cx + r, cy, [251, 188, 4, 255], |_dx, dy| dy >= 0.0),
         (cx, cy + r, [52, 168, 83, 255], |dx, _dy| dx <= 0.0),
@@ -363,7 +400,10 @@ async fn auth_status(
     headers: HeaderMap,
 ) -> Result<impl IntoResponse, AppError> {
     let db = state.db.clone();
-    let user_count = tokio::task::spawn_blocking(move || db.user_count()).await??;
+    let (user_count, allow_registration) = tokio::task::spawn_blocking(move || {
+        Ok::<_, anyhow::Error>((db.user_count()?, db.get_allow_registration()?))
+    })
+    .await??;
     let needs_setup = user_count == 0;
 
     let mut current_user = None;
@@ -377,8 +417,27 @@ async fn auth_status(
     Ok(Json(json!({
         "authenticated": current_user.is_some(),
         "needs_setup": needs_setup,
+        "allow_registration": allow_registration,
         "user": current_user,
     })))
+}
+
+async fn update_auth_settings(
+    State(state): State<Arc<AppState>>,
+    AuthUser(user): AuthUser,
+    Json(req): Json<AuthSettingsRequest>,
+) -> Result<impl IntoResponse, AppError> {
+    if !user.is_admin {
+        return Ok((
+            StatusCode::FORBIDDEN,
+            Json(json!({ "error": "Admin privileges required" })),
+        )
+            .into_response());
+    }
+    let db = state.db.clone();
+    let allowed = req.allow_registration;
+    tokio::task::spawn_blocking(move || db.set_allow_registration(allowed)).await??;
+    Ok(Json(json!({ "allow_registration": allowed })).into_response())
 }
 
 async fn auth_setup(
@@ -548,6 +607,7 @@ async fn auth_me(AuthUser(user): AuthUser) -> impl IntoResponse {
 async fn auth_change_password(
     State(state): State<Arc<AppState>>,
     AuthUser(user): AuthUser,
+    headers: HeaderMap,
     Json(req): Json<ChangePasswordRequest>,
 ) -> Result<impl IntoResponse, AppError> {
     if req.new_password.len() < 6 {
@@ -561,6 +621,7 @@ async fn auth_change_password(
     let db = state.db.clone();
     let uid = user.id.clone();
     let mem_kib = state.argon2_memory_kib;
+    let keep_hash = extract_token_from_headers(&headers).map(|t| hash_session_token(&t));
     let ok = tokio::task::spawn_blocking(move || -> anyhow::Result<bool> {
         let Some((_, stored_hash)) = db.get_user_with_hash_by_id(&uid)? else {
             return Ok(false);
@@ -569,7 +630,15 @@ async fn auth_change_password(
             return Ok(false);
         }
         let new_hash = hash_password_with_memory(&req.new_password, mem_kib)?;
-        db.update_user_password(&uid, &new_hash)
+        let updated = db.update_user_password(&uid, &new_hash)?;
+        if updated {
+            if let Some(ref keep) = keep_hash {
+                db.delete_sessions_for_user_except(&uid, keep)?;
+            } else {
+                db.delete_sessions_for_user(&uid)?;
+            }
+        }
+        Ok(updated)
     })
     .await??;
 
@@ -625,10 +694,11 @@ async fn create_user(
         .map(|s| s.trim().to_string())
         .filter(|s| !s.is_empty());
     let is_admin = req.is_admin.unwrap_or(false);
+    let quota_bytes = req.quota_bytes.filter(|&q| q > 0);
     let mem_kib = state.argon2_memory_kib;
     let created = tokio::task::spawn_blocking(move || -> anyhow::Result<_> {
         let hash = hash_password_with_memory(&req.password, mem_kib)?;
-        db.create_user(&username, display_name.as_deref(), &hash, is_admin)
+        db.create_user_with_quota(&username, display_name.as_deref(), &hash, is_admin, quota_bytes)
     })
     .await?;
 
@@ -642,21 +712,176 @@ async fn create_user(
     }
 }
 
+async fn update_user(
+    State(state): State<Arc<AppState>>,
+    AuthUser(user): AuthUser,
+    Path(id): Path<String>,
+    Json(req): Json<UpdateUserRequest>,
+) -> Result<impl IntoResponse, AppError> {
+    if !user.is_admin {
+        return Ok((
+            StatusCode::FORBIDDEN,
+            Json(json!({ "error": "Admin privileges required" })),
+        )
+            .into_response());
+    }
+    if let Some(ref pw) = req.password {
+        if pw.len() < 6 {
+            return Ok((
+                StatusCode::BAD_REQUEST,
+                Json(json!({ "error": "Password must be at least 6 characters" })),
+            )
+                .into_response());
+        }
+    }
+
+    enum AdminOp<T> {
+        Ok(T),
+        NotFound,
+        BadRequest(&'static str),
+    }
+
+    let db = state.db.clone();
+    let mem_kib = state.argon2_memory_kib;
+    let target_id = id.clone();
+    let revoke_sessions = req.password.is_some() || req.is_admin.is_some();
+
+    let res = tokio::task::spawn_blocking(move || -> anyhow::Result<AdminOp<crate::models::UserInfo>> {
+        let Some((target, _)) = db.get_user_with_hash_by_id(&target_id)? else {
+            return Ok(AdminOp::NotFound);
+        };
+        if req.is_admin == Some(false) && target.is_admin && db.admin_count()? <= 1 {
+            return Ok(AdminOp::BadRequest("Cannot demote the last admin"));
+        }
+        let new_hash = match req.password {
+            Some(ref pw) => Some(hash_password_with_memory(pw, mem_kib)?),
+            None => None,
+        };
+        let dn_trimmed = req
+            .display_name
+            .map(|s| s.trim().to_string());
+        let dn_opt = dn_trimmed
+            .as_deref()
+            .map(|s| if s.is_empty() { None } else { Some(s) });
+        let quota_opt = req
+            .quota_bytes
+            .map(|q| if q > 0 { Some(q) } else { None });
+        let Some(updated) = db.update_user_by_admin(
+            &target_id,
+            dn_opt,
+            req.is_admin,
+            new_hash.as_deref(),
+            quota_opt,
+        )? else {
+            return Ok(AdminOp::NotFound);
+        };
+        if revoke_sessions {
+            db.delete_sessions_for_user(&target_id)?;
+        }
+        Ok(AdminOp::Ok(updated))
+    })
+    .await??;
+
+    match res {
+        AdminOp::BadRequest(msg) => {
+            Ok((StatusCode::BAD_REQUEST, Json(json!({ "error": msg }))).into_response())
+        }
+        AdminOp::NotFound => {
+            Ok((StatusCode::NOT_FOUND, Json(json!({ "error": "User not found" }))).into_response())
+        }
+        AdminOp::Ok(u) => Ok(Json(u).into_response()),
+    }
+}
+
+async fn delete_user(
+    State(state): State<Arc<AppState>>,
+    AuthUser(user): AuthUser,
+    Path(id): Path<String>,
+) -> Result<impl IntoResponse, AppError> {
+    if !user.is_admin {
+        return Ok((
+            StatusCode::FORBIDDEN,
+            Json(json!({ "error": "Admin privileges required" })),
+        )
+            .into_response());
+    }
+    if id == user.id {
+        return Ok((
+            StatusCode::BAD_REQUEST,
+            Json(json!({ "error": "Cannot delete your own account" })),
+        )
+            .into_response());
+    }
+
+    enum DeleteOp {
+        Ok(Vec<String>),
+        NotFound,
+        BadRequest(&'static str),
+    }
+
+    let db = state.db.clone();
+    let target_id = id.clone();
+    let res = tokio::task::spawn_blocking(move || -> anyhow::Result<DeleteOp> {
+        let Some((target, _)) = db.get_user_with_hash_by_id(&target_id)? else {
+            return Ok(DeleteOp::NotFound);
+        };
+        if target.is_admin && db.admin_count()? <= 1 {
+            return Ok(DeleteOp::BadRequest("Cannot delete the last admin"));
+        }
+        match db.delete_user_and_data(&target_id)? {
+            Some(list) => Ok(DeleteOp::Ok(list)),
+            None => Ok(DeleteOp::NotFound),
+        }
+    })
+    .await??;
+
+    let sha256s = match res {
+        DeleteOp::BadRequest(msg) => {
+            return Ok((StatusCode::BAD_REQUEST, Json(json!({ "error": msg }))).into_response())
+        }
+        DeleteOp::NotFound => {
+            return Ok((StatusCode::NOT_FOUND, Json(json!({ "error": "User not found" }))).into_response())
+        }
+        DeleteOp::Ok(list) => list,
+    };
+
+    state.media.remove_user_media_dir(&id).await;
+    for sha in sha256s {
+        let db = state.db.clone();
+        let remaining = tokio::task::spawn_blocking({
+            let s = sha.clone();
+            move || db.count_media_by_sha256(&s)
+        })
+        .await??;
+        if remaining == 0 {
+            state.media.remove_all_thumbs(&sha).await;
+        }
+    }
+
+    Ok(Json(json!({ "deleted": true })).into_response())
+}
+
 async fn system_specs(
     State(state): State<Arc<AppState>>,
     AuthUser(user): AuthUser,
 ) -> Result<impl IntoResponse, AppError> {
     let db = state.db.clone();
+    let is_admin = user.is_admin;
     let stats = tokio::task::spawn_blocking(move || db.get_stats_for_user(&user)).await??;
-    Ok(Json(json!({
-        "device": state.device_profile,
-        "library": stats,
-        "paths": {
+    let paths = if is_admin {
+        json!({
             "config_file": state.config_path,
             "media_dir": state.media.media_dir,
             "thumb_dir": state.media.thumb_dir,
             "temp_dir": state.temp_dir,
-        }
+        })
+    } else {
+        serde_json::Value::Null
+    };
+    Ok(Json(json!({
+        "device": state.device_profile,
+        "library": stats,
+        "paths": paths,
     })))
 }
 
@@ -789,7 +1014,12 @@ async fn delete_media(
         tokio::task::spawn_blocking(move || db.delete_media_for_user(&id, &user)).await??;
     if deleted {
         let _ = tokio::fs::remove_file(orig_path).await;
-        state.media.remove_all_thumbs(&sha256).await;
+        let db = state.db.clone();
+        let s = sha256.clone();
+        let remaining = tokio::task::spawn_blocking(move || db.count_media_by_sha256(&s)).await??;
+        if remaining == 0 {
+            state.media.remove_all_thumbs(&sha256).await;
+        }
     }
 
     Ok(Json(json!({ "deleted": deleted })).into_response())
@@ -804,7 +1034,12 @@ async fn empty_trash(
     let count = removed.len();
     for (rel_path, sha256) in removed {
         let _ = tokio::fs::remove_file(state.media.original_path(&rel_path)).await;
-        state.media.remove_all_thumbs(&sha256).await;
+        let db = state.db.clone();
+        let s = sha256.clone();
+        let remaining = tokio::task::spawn_blocking(move || db.count_media_by_sha256(&s)).await??;
+        if remaining == 0 {
+            state.media.remove_all_thumbs(&sha256).await;
+        }
     }
     Ok(Json(json!({ "deleted_count": count })))
 }
@@ -862,7 +1097,12 @@ async fn upload_media(
 
         match state
             .media
-            .ingest_uploaded_file(temp_path.clone(), filename.clone(), Some(user.id.clone()))
+            .ingest_uploaded_file_with_quota(
+                temp_path.clone(),
+                filename.clone(),
+                Some(user.id.clone()),
+                user.quota_bytes,
+            )
             .await
         {
             Ok(item) => uploaded.push(item),
@@ -874,7 +1114,11 @@ async fn upload_media(
     }
 
     let status = if uploaded.is_empty() && !errors.is_empty() {
-        StatusCode::BAD_REQUEST
+        if errors.iter().all(|e| e.contains("Storage quota exceeded")) {
+            StatusCode::PAYLOAD_TOO_LARGE
+        } else {
+            StatusCode::BAD_REQUEST
+        }
     } else {
         StatusCode::CREATED
     };
@@ -918,6 +1162,15 @@ async fn serve_thumbnail(
     let Some(item) = item else {
         return Ok(StatusCode::NOT_FOUND.into_response());
     };
+    serve_thumbnail_for_item(state, item, query, headers).await
+}
+
+async fn serve_thumbnail_for_item(
+    state: Arc<AppState>,
+    item: MediaItem,
+    query: ThumbSizeQuery,
+    headers: HeaderMap,
+) -> Result<Response, AppError> {
     if !item.has_thumb {
         return Ok(StatusCode::NOT_FOUND.into_response());
     }
@@ -969,7 +1222,14 @@ async fn stream_media_file(
     let Some(item) = item else {
         return Ok(StatusCode::NOT_FOUND.into_response());
     };
+    stream_media_for_item(state, item, headers).await
+}
 
+async fn stream_media_for_item(
+    state: Arc<AppState>,
+    item: MediaItem,
+    headers: HeaderMap,
+) -> Result<Response, AppError> {
     let file_path = state.media.original_path(&item.relative_path);
     let mut file = match tokio::fs::File::open(&file_path).await {
         Ok(f) => f,
@@ -1149,6 +1409,354 @@ async fn remove_album_item(
     })
     .await??;
     Ok(Json(json!({ "removed": removed })))
+}
+
+async fn list_invites(
+    State(state): State<Arc<AppState>>,
+    AuthUser(user): AuthUser,
+) -> Result<impl IntoResponse, AppError> {
+    if !user.is_admin {
+        return Ok((
+            StatusCode::FORBIDDEN,
+            Json(json!({ "error": "Admin privileges required" })),
+        )
+            .into_response());
+    }
+    let db = state.db.clone();
+    let invites = tokio::task::spawn_blocking(move || db.list_invites()).await??;
+    Ok(Json(invites).into_response())
+}
+
+async fn create_invite(
+    State(state): State<Arc<AppState>>,
+    AuthUser(user): AuthUser,
+    Json(req): Json<CreateInviteRequest>,
+) -> Result<impl IntoResponse, AppError> {
+    if !user.is_admin {
+        return Ok((
+            StatusCode::FORBIDDEN,
+            Json(json!({ "error": "Admin privileges required" })),
+        )
+            .into_response());
+    }
+    let hours = req.expires_hours.unwrap_or(72).clamp(1, 24 * 30);
+    let expires_at = (Timestamp::now() + SignedDuration::from_secs(hours * 3600)).to_string();
+    let raw_token = generate_session_token();
+    let token_hash = hash_session_token(&raw_token);
+    let is_admin = req.is_admin.unwrap_or(false);
+    let quota_bytes = req.quota_bytes.filter(|&q| q > 0);
+    let db = state.db.clone();
+    let uid = user.id.clone();
+
+    let invite = tokio::task::spawn_blocking(move || {
+        db.create_invite(&token_hash, &uid, is_admin, quota_bytes, &expires_at)
+    })
+    .await??;
+
+    Ok((
+        StatusCode::CREATED,
+        Json(json!({
+            "invite": invite,
+            "token": raw_token,
+        })),
+    )
+        .into_response())
+}
+
+async fn delete_invite(
+    State(state): State<Arc<AppState>>,
+    AuthUser(user): AuthUser,
+    Path(id): Path<String>,
+) -> Result<impl IntoResponse, AppError> {
+    if !user.is_admin {
+        return Ok((
+            StatusCode::FORBIDDEN,
+            Json(json!({ "error": "Admin privileges required" })),
+        )
+            .into_response());
+    }
+    let db = state.db.clone();
+    let deleted = tokio::task::spawn_blocking(move || db.delete_invite(&id)).await??;
+    Ok(Json(json!({ "deleted": deleted })).into_response())
+}
+
+async fn auth_register(
+    State(state): State<Arc<AppState>>,
+    headers: HeaderMap,
+    Json(req): Json<RegisterRequest>,
+) -> Result<Response, AppError> {
+    let username = req.username.trim().to_string();
+    if username.len() < 3 || username.chars().any(|c| c.is_control()) {
+        return Ok((
+            StatusCode::BAD_REQUEST,
+            Json(json!({ "error": "Username must be at least 3 valid characters" })),
+        )
+            .into_response());
+    }
+    if req.password.len() < 6 {
+        return Ok((
+            StatusCode::BAD_REQUEST,
+            Json(json!({ "error": "Password must be at least 6 characters" })),
+        )
+            .into_response());
+    }
+    let invite_token = req
+        .token
+        .as_deref()
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty());
+
+    let limit_key = rate_limit_key(&headers, "register");
+    if let Some(wait_secs) = state.login_limiter.check_limited(&limit_key) {
+        return Ok(Response::builder()
+            .status(StatusCode::TOO_MANY_REQUESTS)
+            .header(header::RETRY_AFTER, wait_secs.to_string())
+            .header(header::CONTENT_TYPE, "application/json")
+            .body(Body::from(
+                json!({ "error": format!("Too many failed registration attempts. Try again in {}s.", wait_secs) })
+                    .to_string(),
+            ))
+            .unwrap());
+    }
+
+    let display_name = req
+        .display_name
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty());
+    let password = req.password;
+    let mem_kib = state.argon2_memory_kib;
+    let ttl_secs = state.session_ttl_secs;
+    let db = state.db.clone();
+
+    enum RegOutcome {
+        Ok((crate::models::UserInfo, String)),
+        InvalidInvite,
+        RegistrationDisabled,
+    }
+
+    let created = tokio::task::spawn_blocking(move || -> anyhow::Result<RegOutcome> {
+        let user = if let Some(ref tok) = invite_token {
+            let invite_hash = hash_session_token(tok);
+            let hash = hash_password_with_memory(&password, mem_kib)?;
+            let Some(u) = db.redeem_invite_and_create_user(
+                &invite_hash,
+                &username,
+                display_name.as_deref(),
+                &hash,
+            )? else {
+                return Ok(RegOutcome::InvalidInvite);
+            };
+            u
+        } else {
+            if !db.get_allow_registration()? {
+                return Ok(RegOutcome::RegistrationDisabled);
+            }
+            let hash = hash_password_with_memory(&password, mem_kib)?;
+            db.create_user(&username, display_name.as_deref(), &hash, false)?
+        };
+
+        let raw_token = generate_session_token();
+        let token_hash = hash_session_token(&raw_token);
+        let expires_at = (Timestamp::now() + SignedDuration::from_secs(ttl_secs)).to_string();
+        db.create_session(&token_hash, &user.id, &expires_at)?;
+        Ok(RegOutcome::Ok((user, raw_token)))
+    })
+    .await;
+
+    let (user, raw_token) = match created {
+        Ok(Ok(RegOutcome::Ok(pair))) => {
+            state.login_limiter.clear(&limit_key);
+            pair
+        }
+        Ok(Ok(RegOutcome::InvalidInvite)) => {
+            state.login_limiter.record_failure(&limit_key);
+            return Ok((
+                StatusCode::BAD_REQUEST,
+                Json(json!({ "error": "Invalid, expired, or already used invite token" })),
+            )
+                .into_response());
+        }
+        Ok(Ok(RegOutcome::RegistrationDisabled)) => {
+            state.login_limiter.record_failure(&limit_key);
+            return Ok((
+                StatusCode::FORBIDDEN,
+                Json(json!({ "error": "Public registration is disabled; an invite code is required" })),
+            )
+                .into_response());
+        }
+        Ok(Err(e)) => {
+            return Ok((
+                StatusCode::CONFLICT,
+                Json(json!({ "error": e.to_string() })),
+            )
+                .into_response());
+        }
+        Err(e) => return Err(AppError(e.into())),
+    };
+
+    let cookie = build_session_cookie(&headers, &raw_token, ttl_secs);
+    Ok(Response::builder()
+        .status(StatusCode::CREATED)
+        .header(header::SET_COOKIE, cookie)
+        .header(header::CONTENT_TYPE, "application/json")
+        .body(Body::from(
+            json!({ "user": user, "token": raw_token }).to_string(),
+        ))
+        .unwrap())
+}
+
+async fn list_album_shares(
+    State(state): State<Arc<AppState>>,
+    AuthUser(user): AuthUser,
+    Path(id): Path<String>,
+) -> Result<impl IntoResponse, AppError> {
+    let db = state.db.clone();
+    let res = tokio::task::spawn_blocking(move || db.list_album_shares(&id, &user)).await??;
+    match res {
+        Some(shares) => Ok(Json(shares).into_response()),
+        None => Ok((StatusCode::NOT_FOUND, Json(json!({ "error": "Album not found" }))).into_response()),
+    }
+}
+
+async fn add_album_share(
+    State(state): State<Arc<AppState>>,
+    AuthUser(user): AuthUser,
+    Path(id): Path<String>,
+    Json(req): Json<ShareAlbumRequest>,
+) -> Result<impl IntoResponse, AppError> {
+    let target = req.username.trim().to_string();
+    if target.is_empty() {
+        return Ok((
+            StatusCode::BAD_REQUEST,
+            Json(json!({ "error": "Username is required" })),
+        )
+            .into_response());
+    }
+    let role = req
+        .role
+        .as_deref()
+        .filter(|r| *r == "viewer")
+        .unwrap_or("viewer")
+        .to_string();
+    let db = state.db.clone();
+    let res = tokio::task::spawn_blocking(move || {
+        db.add_album_share_by_username(&id, &target, &role, &user)
+    })
+    .await?;
+
+    match res {
+        Ok(Some(share)) => Ok((StatusCode::CREATED, Json(share)).into_response()),
+        Ok(None) => Ok((StatusCode::NOT_FOUND, Json(json!({ "error": "Album not found" }))).into_response()),
+        Err(e) => Ok((
+            StatusCode::BAD_REQUEST,
+            Json(json!({ "error": e.to_string() })),
+        )
+            .into_response()),
+    }
+}
+
+async fn remove_album_share(
+    State(state): State<Arc<AppState>>,
+    AuthUser(user): AuthUser,
+    Path((id, target_user_id)): Path<(String, String)>,
+) -> Result<impl IntoResponse, AppError> {
+    let db = state.db.clone();
+    let removed = tokio::task::spawn_blocking(move || {
+        db.remove_album_share(&id, &target_user_id, &user)
+    })
+    .await??;
+    Ok(Json(json!({ "removed": removed })))
+}
+
+async fn list_share_links(
+    State(state): State<Arc<AppState>>,
+    AuthUser(user): AuthUser,
+    Path(id): Path<String>,
+) -> Result<impl IntoResponse, AppError> {
+    let db = state.db.clone();
+    let res = tokio::task::spawn_blocking(move || db.list_share_links(&id, &user)).await??;
+    match res {
+        Some(links) => Ok(Json(links).into_response()),
+        None => Ok((StatusCode::NOT_FOUND, Json(json!({ "error": "Album not found" }))).into_response()),
+    }
+}
+
+async fn create_share_link(
+    State(state): State<Arc<AppState>>,
+    AuthUser(user): AuthUser,
+    Path(id): Path<String>,
+    Json(req): Json<CreateShareLinkRequest>,
+) -> Result<impl IntoResponse, AppError> {
+    let expires_at = req.expires_hours.filter(|&h| h > 0).map(|h| {
+        let clamped = h.clamp(1, 24 * 365);
+        (Timestamp::now() + SignedDuration::from_secs(clamped * 3600)).to_string()
+    });
+    let token = generate_session_token();
+    let db = state.db.clone();
+    let res = tokio::task::spawn_blocking(move || {
+        db.create_share_link(&id, &token, expires_at.as_deref(), &user)
+    })
+    .await??;
+    match res {
+        Some(link) => Ok((StatusCode::CREATED, Json(link)).into_response()),
+        None => Ok((StatusCode::NOT_FOUND, Json(json!({ "error": "Album not found" }))).into_response()),
+    }
+}
+
+async fn delete_share_link(
+    State(state): State<Arc<AppState>>,
+    AuthUser(user): AuthUser,
+    Path((id, link_id)): Path<(String, String)>,
+) -> Result<impl IntoResponse, AppError> {
+    let db = state.db.clone();
+    let deleted =
+        tokio::task::spawn_blocking(move || db.delete_share_link(&id, &link_id, &user)).await??;
+    Ok(Json(json!({ "deleted": deleted })))
+}
+
+async fn get_public_share(
+    State(state): State<Arc<AppState>>,
+    Path(token): Path<String>,
+) -> Result<impl IntoResponse, AppError> {
+    let db = state.db.clone();
+    let res = tokio::task::spawn_blocking(move || db.get_public_share_album(&token)).await??;
+    match res {
+        Some((album, items)) => Ok(Json(json!({ "album": album, "items": items })).into_response()),
+        None => Ok((StatusCode::NOT_FOUND, Json(json!({ "error": "Share link not found or expired" }))).into_response()),
+    }
+}
+
+async fn serve_public_share_thumb(
+    State(state): State<Arc<AppState>>,
+    Path((token, media_id)): Path<(String, String)>,
+    Query(query): Query<ThumbSizeQuery>,
+    headers: HeaderMap,
+) -> Result<Response, AppError> {
+    let db = state.db.clone();
+    let item = tokio::task::spawn_blocking(move || {
+        db.get_public_share_media_item(&token, &media_id)
+    })
+    .await??;
+    let Some(item) = item else {
+        return Ok(StatusCode::NOT_FOUND.into_response());
+    };
+    serve_thumbnail_for_item(state, item, query, headers).await
+}
+
+async fn stream_public_share_file(
+    State(state): State<Arc<AppState>>,
+    Path((token, media_id)): Path<(String, String)>,
+    headers: HeaderMap,
+) -> Result<Response, AppError> {
+    let db = state.db.clone();
+    let item = tokio::task::spawn_blocking(move || {
+        db.get_public_share_media_item(&token, &media_id)
+    })
+    .await??;
+    let Some(item) = item else {
+        return Ok(StatusCode::NOT_FOUND.into_response());
+    };
+    stream_media_for_item(state, item, headers).await
 }
 
 struct AppError(anyhow::Error);

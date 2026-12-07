@@ -1,11 +1,14 @@
 import { File, UploadType } from 'expo-file-system';
 import type {
   Album,
+  AlbumShareInfo,
   AuthStatusResponse,
   AuthTokenResponse,
+  InviteInfo,
   MediaItem,
   MediaSyncResponse,
   PagedMediaResponse,
+  ShareLinkInfo,
   SystemSpecs,
   ThumbSize,
   TimelineBucket,
@@ -142,6 +145,30 @@ export class LuminaClient {
     });
   }
 
+  async register(
+    token: string | undefined,
+    username: string,
+    password: string,
+    displayName?: string,
+  ): Promise<AuthTokenResponse> {
+    return this.request('/api/auth/register', {
+      method: 'POST',
+      body: JSON.stringify({
+        token: token?.trim() || undefined,
+        username,
+        password,
+        display_name: displayName || undefined,
+      }),
+    });
+  }
+
+  async updateAuthSettings(allowRegistration: boolean): Promise<{ allow_registration: boolean }> {
+    return this.request('/api/auth/settings', {
+      method: 'PATCH',
+      body: JSON.stringify({ allow_registration: allowRegistration }),
+    });
+  }
+
   async login(username: string, password: string): Promise<AuthTokenResponse> {
     return this.request('/api/auth/login', {
       method: 'POST',
@@ -169,6 +196,116 @@ export class LuminaClient {
         new_password: newPassword,
       }),
     });
+  }
+
+  async listUsers(): Promise<UserInfo[]> {
+    return this.request('/api/auth/users');
+  }
+
+  async createUser(params: {
+    username: string;
+    password: string;
+    displayName?: string;
+    isAdmin?: boolean;
+    quotaBytes?: number | null;
+  }): Promise<UserInfo> {
+    return this.request('/api/auth/users', {
+      method: 'POST',
+      body: JSON.stringify({
+        username: params.username,
+        password: params.password,
+        display_name: params.displayName || undefined,
+        is_admin: params.isAdmin ?? false,
+        quota_bytes: params.quotaBytes ?? undefined,
+      }),
+    });
+  }
+
+  async updateUser(
+    userId: string,
+    params: {
+      displayName?: string;
+      isAdmin?: boolean;
+      password?: string;
+      quotaBytes?: number | null;
+    },
+  ): Promise<UserInfo> {
+    return this.request(`/api/auth/users/${encodeURIComponent(userId)}`, {
+      method: 'PATCH',
+      body: JSON.stringify({
+        display_name: params.displayName,
+        is_admin: params.isAdmin,
+        password: params.password,
+        quota_bytes: params.quotaBytes,
+      }),
+    });
+  }
+
+  async deleteUser(userId: string): Promise<{ deleted: boolean }> {
+    return this.request(`/api/auth/users/${encodeURIComponent(userId)}`, {
+      method: 'DELETE',
+    });
+  }
+
+  async listInvites(): Promise<InviteInfo[]> {
+    return this.request('/api/auth/invites');
+  }
+
+  async createInvite(params: {
+    expiresHours?: number;
+    isAdmin?: boolean;
+    quotaBytes?: number | null;
+  } = {}): Promise<{ invite: InviteInfo; token: string }> {
+    return this.request('/api/auth/invites', {
+      method: 'POST',
+      body: JSON.stringify({
+        expires_hours: params.expiresHours,
+        is_admin: params.isAdmin,
+        quota_bytes: params.quotaBytes,
+      }),
+    });
+  }
+
+  async deleteInvite(inviteId: string): Promise<{ deleted: boolean }> {
+    return this.request(`/api/auth/invites/${encodeURIComponent(inviteId)}`, {
+      method: 'DELETE',
+    });
+  }
+
+  async listAlbumShares(albumId: string): Promise<AlbumShareInfo[]> {
+    return this.request(`/api/albums/${encodeURIComponent(albumId)}/shares`);
+  }
+
+  async addAlbumShare(albumId: string, username: string): Promise<AlbumShareInfo> {
+    return this.request(`/api/albums/${encodeURIComponent(albumId)}/shares`, {
+      method: 'POST',
+      body: JSON.stringify({ username }),
+    });
+  }
+
+  async removeAlbumShare(albumId: string, userId: string): Promise<{ removed: boolean }> {
+    return this.request(
+      `/api/albums/${encodeURIComponent(albumId)}/shares/${encodeURIComponent(userId)}`,
+      { method: 'DELETE' },
+    );
+  }
+
+  async listShareLinks(albumId: string): Promise<ShareLinkInfo[]> {
+    return this.request(`/api/albums/${encodeURIComponent(albumId)}/share-links`);
+  }
+
+  async createShareLink(albumId: string, expiresHours?: number): Promise<ShareLinkInfo> {
+    return this.request(`/api/albums/${encodeURIComponent(albumId)}/share-links`, {
+      method: 'POST',
+      body: JSON.stringify({ expires_hours: expiresHours }),
+    });
+  }
+
+  async deleteShareLink(albumId: string, linkId: string): Promise<{ deleted: boolean }> {
+    return this.request(
+      `/api/albums/${encodeURIComponent(albumId)}/share-links/${encodeURIComponent(linkId)}`,
+      { method: 'DELETE' },
+    );
   }
 
   async listMedia(params: {
