@@ -1,6 +1,6 @@
 import { MaterialIcons } from '@expo/vector-icons';
 import { Image } from 'expo-image';
-import React, { useEffect, useState } from 'react';
+import React, { useCallback, useEffect, useState } from 'react';
 import {
   ActivityIndicator,
   Alert,
@@ -16,6 +16,8 @@ import {
   View,
 } from 'react-native';
 import { useSafeAreaInsets } from 'react-native-safe-area-context';
+import pkg from '../../package.json';
+import { LuminaLogo } from '../components/LuminaLogo';
 import {
   useAppActions,
   useAppAuth,
@@ -73,33 +75,57 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({ visible, onClose }
   const [regToggleBusy, setRegToggleBusy] = useState(false);
   const [switchingId, setSwitchingId] = useState<string | null>(null);
 
-  const loadAdminUsers = async () => {
+  const fetchAdminSnapshot = useCallback(async () => {
+    const [list, invites, status] = await Promise.all([
+      client.listUsers(),
+      client.listInvites(),
+      client.authStatus(),
+    ]);
+    return { list, invites, allowReg: !!status.allow_registration };
+  }, [client]);
+
+  const loadAdminUsers = useCallback(async () => {
     if (!user?.is_admin) return;
     setUsersLoading(true);
     try {
-      const [list, invites, status] = await Promise.all([
-        client.listUsers(),
-        client.listInvites(),
-        client.authStatus(),
-      ]);
-      setAdminUsers(list);
-      setAdminInvites(invites);
-      setAllowRegistration(!!status.allow_registration);
+      const snapshot = await fetchAdminSnapshot();
+      setAdminUsers(snapshot.list);
+      setAdminInvites(snapshot.invites);
+      setAllowRegistration(snapshot.allowReg);
     } catch {
       // Ignore transient fetch errors
     } finally {
       setUsersLoading(false);
     }
-  };
+  }, [fetchAdminSnapshot, user?.is_admin]);
 
   useEffect(() => {
-    if (visible) {
-      refreshSpecs();
-      if (user?.is_admin) {
-        loadAdminUsers();
+    if (!visible) return;
+    refreshSpecs();
+    if (!user?.is_admin) return;
+
+    let cancelled = false;
+    void (async () => {
+      await Promise.resolve();
+      if (cancelled) return;
+      setUsersLoading(true);
+      try {
+        const snapshot = await fetchAdminSnapshot();
+        if (cancelled) return;
+        setAdminUsers(snapshot.list);
+        setAdminInvites(snapshot.invites);
+        setAllowRegistration(snapshot.allowReg);
+      } catch {
+        // Ignore transient fetch errors
+      } finally {
+        if (!cancelled) setUsersLoading(false);
       }
-    }
-  }, [visible, refreshSpecs, user?.is_admin]);
+    })();
+
+    return () => {
+      cancelled = true;
+    };
+  }, [visible, refreshSpecs, user?.is_admin, fetchAdminSnapshot]);
 
   const handleSaveServerUrl = async () => {
     setServerBusy(true);
@@ -930,6 +956,13 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({ visible, onClose }
             <MaterialIcons name="logout" size={18} color={colors.onErrorContainer} />
             <Text style={[styles.signOutText, { color: colors.onErrorContainer }]}>Sign out</Text>
           </Pressable>
+
+          <View style={styles.brandFooter}>
+            <LuminaLogo size={24} />
+            <Text style={[styles.brandFooterText, { color: colors.onSurfaceVariant }]}>
+              Lumina Photos v{pkg.version}
+            </Text>
+          </View>
           </ScrollView>
         </KeyboardAvoidingView>
       </View>
@@ -1099,5 +1132,16 @@ const styles = StyleSheet.create({
   signOutText: {
     fontSize: 15,
     fontWeight: '600',
+  },
+  brandFooter: {
+    marginTop: 24,
+    flexDirection: 'row',
+    alignItems: 'center',
+    justifyContent: 'center',
+    gap: 8,
+  },
+  brandFooterText: {
+    fontSize: 12,
+    fontWeight: '500',
   },
 });

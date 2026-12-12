@@ -1,0 +1,6 @@
+{$LUMINA_SITE_ADDRESS::80} {
+	{$LUMINA_TLS_DIRECTIVE:}
+	reverse_proxy lumina:8181 {
+		flush_interval -1
+	}
+}

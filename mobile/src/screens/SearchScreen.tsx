@@ -107,7 +107,12 @@ export const SearchScreen: React.FC = () => {
             returnKeyType="search"
           />
           {query ? (
-            <Pressable onPress={() => setQuery('')} hitSlop={8}>
+            <Pressable
+              onPress={() => setQuery('')}
+              hitSlop={8}
+              accessibilityRole="button"
+              accessibilityLabel="Clear search"
+            >
               <MaterialIcons name="close" size={18} color={colors.onSurfaceVariant} />
             </Pressable>
           ) : null}
@@ -116,6 +121,7 @@ export const SearchScreen: React.FC = () => {
         <ScrollView
           horizontal
           showsHorizontalScrollIndicator={false}
+          keyboardShouldPersistTaps="handled"
           contentContainerStyle={styles.chipsRow}
         >
           {FILTER_CHIPS.map((chip) => {
@@ -124,6 +130,8 @@ export const SearchScreen: React.FC = () => {
               <Pressable
                 key={chip.key}
                 onPress={() => setFilter(chip.key)}
+                accessibilityRole="button"
+                accessibilityState={{ selected: active }}
                 style={[
                   styles.chip,
                   {

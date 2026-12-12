@@ -1,6 +1,31 @@
 # Lumina Photos (`lumina-media`)
 
-A fast, lightweight, self-hosted **Google Photos-like media server** written in Rust. Designed to run efficiently on low-memory ARM64 SBCs/devices as well as full desktop and server hardware, with automatic CPU/RAM resource tuning, Argon2id authentication, a safe YAML configuration system, and a Material Design 3 web interface.
+A fast, lightweight, self-hosted **Google Photos-like media server** written in Rust, paired with a Material Design 3 Web UI and an Expo/React Native mobile app (`mobile/`). Designed to run efficiently on low-memory ARM64 SBCs/devices as well as full desktop and server hardware, with automatic CPU/RAM resource tuning, Argon2id authentication, and a safe YAML configuration system.
+
+### Choose Your Setup
+
+| Method | Best For | Entry Point |
+| :--- | :--- | :--- |
+| **Docker Compose** | Fastest self-hosted stack with Caddy HTTPS proxy | [Docker & Docker Compose](#docker--docker-compose) |
+| **Prebuilt Binary** | Bare-metal Linux/macOS/Windows without Docker | [Quick Start (Prebuilt Release Binary)](#quick-start-prebuilt-release-binary) |
+| **Mobile App** | Android APK / Expo client with background photo backup | [Mobile App](#mobile-app) |
+| **From Source** | Custom builds & local development | [Building from Source](#building-from-source) |
+
+<details>
+<summary>Table of Contents</summary>
+
+- [Features](#features)
+- [Docker & Docker Compose](#docker--docker-compose)
+- [Quick Start (Prebuilt Release Binary)](#quick-start-prebuilt-release-binary)
+- [Mobile App](#mobile-app)
+- [Building from Source](#building-from-source)
+- [Configuration Reference](#configuration-reference)
+- [Running as a systemd Service (Linux)](#running-as-a-systemd-service-linux)
+- [HTTP API Overview](#http-api-overview)
+- [Development, Testing & Troubleshooting](#development-testing--troubleshooting)
+- [Publishing a GitHub Release](#publishing-a-github-release)
+
+</details>
 
 ---
 
@@ -67,6 +92,109 @@ Open `http://127.0.0.1:8181` in your browser to create your first administrator 
 
 ---
 
+## Docker & Docker Compose
+
+The [Dockerfile](Dockerfile) builds a statically linked `musl` binary (with the Web UI embedded) into an empty `FROM scratch` image (`~4.1 MB` content size / `~13.2 MB` disk) running as non-root `65532:65532`.
+
+### Option 1: Docker Compose (with Caddy Reverse Proxy)
+
+[compose.yaml](compose.yaml) runs `lumina` behind `caddy:2.9-alpine` (with a lightweight `curlimages/curl` healthcheck sidecar), hardened with `read_only`, `cap_drop: [ALL]`, `no-new-privileges:true`, and JSON log rotation.
+
+**Quick start (HTTP on `127.0.0.1`, works out of the box):**
+
+```bash
+docker compose up -d --build
+# Open http://127.0.0.1
+```
+
+**Optional: Custom local HTTPS domain (e.g., `https://photos.example.com`):**
+
+1. **Set the domain and internal TLS** (in `.env` or your shell) and restart:
+   ```bash
+   LUMINA_SITE_ADDRESS=photos.example.com LUMINA_TLS_DIRECTIVE="tls internal" docker compose up -d
+   ```
+2. **Local DNS entry:** Add `127.0.0.1 photos.example.com` to your hosts file:
+   - **Windows (Administrator PowerShell):**
+     ```powershell
+     Add-Content -Path C:\Windows\System32\drivers\etc\hosts -Value "`r`n127.0.0.1 photos.example.com"
+     ```
+   - **Linux / macOS:**
+     ```bash
+     echo "127.0.0.1 photos.example.com" | sudo tee -a /etc/hosts
+     ```
+3. **Trust Caddy's local Root CA** (for `https://photos.example.com` without browser certificate warnings):
+   ```bash
+   docker compose cp caddy:/data/caddy/pki/authorities/local/root.crt ./caddy-root.crt
+   ```
+   - **Windows (Administrator PowerShell):**
+     ```powershell
+     Import-Certificate -FilePath .\caddy-root.crt -CertStoreLocation Cert:\LocalMachine\Root
+     ```
+   - **macOS / Linux / Firefox:** Import `caddy-root.crt` into your system or browser trust store.
+4. Open `https://photos.example.com`.
+
+**Compose Environment Overrides:**
+- `LUMINA_BIND_IP` (default `127.0.0.1`): Set to `0.0.0.0` to expose Caddy on your LAN.
+- `LUMINA_SITE_ADDRESS` (default `:80`): Set to your domain (e.g., `photos.example.com`) for HTTPS.
+- `LUMINA_TLS_DIRECTIVE` (default empty): Set to `tls internal` for local self-signed HTTPS, or leave empty with a public domain for automatic Let's Encrypt certificates.
+- `LUMINA_HTTP_PORT` / `LUMINA_HTTPS_PORT` (defaults `80` / `443`).
+
+### Option 2: Standalone Docker Container (`FROM scratch`)
+
+```bash
+docker build -t lumina-media .
+
+docker run -d \
+  --name lumina-media \
+  --restart unless-stopped \
+  --read-only \
+  --cap-drop ALL \
+  --security-opt no-new-privileges:true \
+  -p 127.0.0.1:8181:8181 \
+  -v lumina_data:/data \
+  -v lumina_media:/media \
+  lumina-media
+```
+
+To supply a custom `config.yaml`, mount it read-only and set `LUMINA_CONFIG=/config.yaml` (note that `Dockerfile` sets `LUMINA_HOST`, `LUMINA_PORT`, `LUMINA_DATA_DIR`, and `LUMINA_MEDIA_DIR` as env vars, which override those four keys in `config.yaml` unless changed with `-e`):
+
+```bash
+docker run -d \
+  -p 127.0.0.1:8181:8181 \
+  -v lumina_data:/data \
+  -v lumina_media:/media \
+  -v ./config.yaml:/config.yaml:ro \
+  -e LUMINA_CONFIG=/config.yaml \
+  lumina-media
+```
+
+*(Note: The `scratch` image contains no external `ffmpeg` binary, so server-side FFmpeg video thumbnailing is disabled; the mobile app generates video thumbnails client-side.)*
+
+---
+
+## Mobile App
+
+The Expo / React Native client lives in [`mobile/`](mobile/) and supports:
+- Timeline browsing, pinch-to-zoom grid density, favorites, albums, sharing, trash, and search
+- Selective folder background backup with SHA-256 deduplication and Wi-Fi/cellular concurrency tuning
+- Client-side video thumbnail generation
+
+### Install Prebuilt Android APK
+
+Download `lumina-photos-production.apk` from the [Releases](../../releases) page, install it on your Android device, and enter your server URL (e.g., `http://<server-lan-ip>:8181` or your HTTPS domain).
+
+> **Note:** If you use Caddy's `tls internal` self-signed CA locally, mobile OSes reject untrusted certificates by default. Either install Caddy's `root.crt` on your device or use a public domain / HTTP over a private VPN (e.g., Tailscale/WireGuard).
+
+### Run Locally with Expo
+
+```bash
+cd mobile
+npm install
+npm start
+```
+
+---
+
 ## Building from Source
 
 ### Prerequisites
@@ -116,6 +244,8 @@ server:
   host: "127.0.0.1"
   port: 8181
   max_upload_mb: 4096
+  cors_allowed_origins: []
+  trusted_proxies: []
 
 storage:
   data_dir: "./data"                  # SQLite DB, thumbnails, temp uploads
@@ -153,6 +283,8 @@ All YAML files are parsed with `deny_unknown_fields` (unknown keys are rejected)
 | `server.host` | Valid IPv4 or IPv6 address | `127.0.0.1` |
 | `server.port` | `1..=65535` | `8181` |
 | `server.max_upload_mb` | `1..=65536` | `4096` |
+| `server.cors_allowed_origins` | `http://` or `https://` URLs (empty = same-origin only) | `[]` |
+| `server.trusted_proxies` | Valid IP addresses allowed to forward client IP / proto headers | `[]` |
 | `storage.data_dir` | Non-empty path | `./data` |
 | `storage.media_dir` | Optional non-empty path (e.g. USB/NAS mount) | `<data_dir>/library` |
 | `runtime.async_workers` | `1..=64` | Auto-tuned |
@@ -238,13 +370,36 @@ sudo systemctl enable --now lumina-media
 
 ---
 
+## Development, Testing & Troubleshooting
+
+### Running Tests & Checks
+
+```bash
+# Rust server tests
+cargo test
+
+# Mobile unit & integration tests, typecheck, and lint
+cd mobile
+npm run typecheck
+npm run lint
+npm test
+```
+
+### Troubleshooting
+
+- **Editing Windows `hosts` fails with Access Denied:** Open PowerShell as **Administrator** before running `Add-Content` or `Import-Certificate`.
+- **Rate limiter / HTTPS detection behind Caddy:** Add Caddy's Docker bridge IP to `server.trusted_proxies` in `config.yaml` so `X-Forwarded-For` and `X-Forwarded-Proto` are honored.
+- **No video thumbnails in Docker:** The `FROM scratch` image intentionally omits `ffmpeg` (`ffmpeg=false` at startup) to stay ~4 MB; run the native binary with `ffmpeg` installed if server-side video poster generation is required.
+
+---
+
 ## Publishing a GitHub Release
 
-Push a version tag matching `v*` to trigger [`.github/workflows/release.yml`](.github/workflows/release.yml) and publish all platform binaries + `SHA256SUMS.txt` to GitHub Releases:
+Push a version tag matching `v*` to trigger [`.github/workflows/release.yml`](.github/workflows/release.yml) and publish all server binaries, `lumina-photos-production.apk` (when `mobile/` changed), and `SHA256SUMS.txt` to GitHub Releases:
 
 ```bash
 git add .
-git commit -m "Initial release of Lumina Photos media server"
-git tag v0.1.0
+git commit -m "Release v0.1.3"
+git tag v0.1.3
 git push origin main --tags
 ```

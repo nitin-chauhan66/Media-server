@@ -1,4 +1,3 @@
-import { File, UploadType } from 'expo-file-system';
 import type {
   Album,
   AlbumShareInfo,
@@ -24,6 +23,33 @@ export class ApiError extends Error {
     super(message);
     this.status = status;
   }
+}
+
+export function parseUploadResponse(status: number, body: string): MediaItem {
+  let parsed: { uploaded?: MediaItem[]; errors?: string[]; error?: string } | null = null;
+  try {
+    parsed = JSON.parse(body) as {
+      uploaded?: MediaItem[];
+      errors?: string[];
+      error?: string;
+    };
+  } catch {
+    parsed = null;
+  }
+
+  if (status < 200 || status >= 300) {
+    const msg =
+      parsed?.error ||
+      (parsed?.errors && parsed.errors[0]) ||
+      `Upload failed (${status})`;
+    throw new ApiError(msg, status);
+  }
+
+  if (!parsed?.uploaded || parsed.uploaded.length === 0) {
+    throw new ApiError(parsed?.errors?.[0] || 'Upload returned no items', status);
+  }
+
+  return parsed.uploaded[0];
 }
 
 export class LuminaClient {
@@ -376,6 +402,7 @@ export class LuminaClient {
     if (!this.baseUrl) {
       throw new ApiError('Server URL is not configured', 0);
     }
+    const { File, UploadType } = await import('expo-file-system');
     const file = new File(localUri);
     const task = file.createUploadTask(`${this.baseUrl}/api/media/upload`, {
       httpMethod: 'POST',
@@ -392,30 +419,7 @@ export class LuminaClient {
     });
 
     const result = await task.uploadAsync();
-    let parsed: { uploaded?: MediaItem[]; errors?: string[]; error?: string } | null = null;
-    try {
-      parsed = JSON.parse(result.body) as {
-        uploaded?: MediaItem[];
-        errors?: string[];
-        error?: string;
-      };
-    } catch {
-      parsed = null;
-    }
-
-    if (result.status < 200 || result.status >= 300) {
-      const msg =
-        parsed?.error ||
-        (parsed?.errors && parsed.errors[0]) ||
-        `Upload failed (${result.status})`;
-      throw new ApiError(msg, result.status);
-    }
-
-    if (!parsed?.uploaded || parsed.uploaded.length === 0) {
-      throw new ApiError(parsed?.errors?.[0] || 'Upload returned no items', result.status);
-    }
-
-    return parsed.uploaded[0];
+    return parseUploadResponse(result.status, result.body);
   }
 
   async updateMedia(
