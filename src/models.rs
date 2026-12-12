@@ -15,7 +15,7 @@ impl MediaKind {
         }
     }
 
-    pub fn from_str(s: &str) -> Self {
+    pub fn parse(s: &str) -> Self {
         if s.eq_ignore_ascii_case("video") {
             MediaKind::Video
         } else {
@@ -55,6 +55,58 @@ pub struct MediaItem {
     pub caption: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub owner_id: Option<String>,
+}
+
+/// Sanitized media metadata returned on unauthenticated public share links (omits `owner_id`, `relative_path`, sha256, and GPS coordinates).
+#[derive(Debug, Clone, Serialize)]
+pub struct PublicMediaItem {
+    pub id: String,
+    pub filename: String,
+    pub mime_type: String,
+    pub kind: MediaKind,
+    pub size_bytes: i64,
+    pub width: Option<i32>,
+    pub height: Option<i32>,
+    pub duration_secs: Option<f64>,
+    pub taken_at: String,
+    pub created_at: String,
+    pub updated_at: String,
+    pub camera_make: Option<String>,
+    pub camera_model: Option<String>,
+    pub lens: Option<String>,
+    pub iso: Option<i32>,
+    pub aperture: Option<String>,
+    pub shutter_speed: Option<String>,
+    pub focal_length: Option<String>,
+    pub has_thumb: bool,
+    pub caption: Option<String>,
+}
+
+impl From<MediaItem> for PublicMediaItem {
+    fn from(m: MediaItem) -> Self {
+        Self {
+            id: m.id,
+            filename: m.filename,
+            mime_type: m.mime_type,
+            kind: m.kind,
+            size_bytes: m.size_bytes,
+            width: m.width,
+            height: m.height,
+            duration_secs: m.duration_secs,
+            taken_at: m.taken_at,
+            created_at: m.created_at,
+            updated_at: m.updated_at,
+            camera_make: m.camera_make,
+            camera_model: m.camera_model,
+            lens: m.lens,
+            iso: m.iso,
+            aperture: m.aperture,
+            shutter_speed: m.shutter_speed,
+            focal_length: m.focal_length,
+            has_thumb: m.has_thumb,
+            caption: m.caption,
+        }
+    }
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]

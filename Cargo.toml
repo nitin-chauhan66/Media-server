@@ -38,3 +38,13 @@ strip = true
 [dev-dependencies]
 tower = { version = "0.5", features = ["util"] }
 http-body-util = "0.1"
+
+[lints.rust]
+future_incompatible = "warn"
+nonstandard_style = "deny"
+
+[lints.clippy]
+all = { level = "deny", priority = 10 }
+perf = { level = "deny", priority = 9 }
+redundant_clone = { level = "deny", priority = 8 }
+needless_collect = { level = "deny", priority = 7 }

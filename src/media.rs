@@ -1,14 +1,16 @@
 use crate::db::Database;
 use crate::models::{MediaItem, MediaKind};
 use anyhow::Result;
-use jiff::{civil::DateTime as CivilDateTime, tz::TimeZone, Timestamp};
 use exif::{In, Tag, Value};
 use image::codecs::jpeg::JpegEncoder;
 use image::imageops::FilterType;
+use image::{ImageReader, Limits};
+use jiff::{civil::DateTime as CivilDateTime, tz::TimeZone, Timestamp};
 use sha2::{Digest, Sha256};
+use std::collections::HashMap;
 use std::fs::File;
 use std::io::{BufReader, Read};
-use std::path::{Path, PathBuf};
+use std::path::{Component, Path, PathBuf};
 use std::process::Command;
 use std::sync::Arc;
 use tokio::sync::Semaphore;
@@ -26,8 +28,8 @@ pub enum ThumbSize {
 impl ThumbSize {
     pub fn parse(s: Option<&str>) -> Self {
         match s.map(|v| v.trim().to_ascii_lowercase()).as_deref() {
-            Some("sm") | Some("small") => ThumbSize::Sm,
-            Some("lg") | Some("large") | Some("preview") => ThumbSize::Lg,
+            Some("sm" | "small") => ThumbSize::Sm,
+            Some("lg" | "large" | "preview") => ThumbSize::Lg,
             _ => ThumbSize::Md,
         }
     }
@@ -51,6 +53,7 @@ pub struct MediaEngine {
     pub ffmpeg_available: bool,
     pub thumb_semaphore: Arc<Semaphore>,
     pub scan_lock: Arc<tokio::sync::Mutex<()>>,
+    pub thumb_inflight: Arc<tokio::sync::Mutex<HashMap<String, Arc<tokio::sync::Mutex<()>>>>>,
 }
 
 #[derive(Default)]
@@ -76,6 +79,8 @@ struct IndexFileArgs {
     kind: MediaKind,
     ext: String,
     owner_id: Option<String>,
+    quota_bytes: Option<i64>,
+    remove_on_error: bool,
 }
 
 impl MediaEngine {
@@ -99,6 +104,7 @@ impl MediaEngine {
             ffmpeg_available,
             thumb_semaphore: Arc::new(Semaphore::new(thumb_concurrency.max(1))),
             scan_lock: Arc::new(tokio::sync::Mutex::new(())),
+            thumb_inflight: Arc::new(tokio::sync::Mutex::new(HashMap::new())),
         })
     }
 
@@ -109,9 +115,9 @@ impl MediaEngine {
     pub fn thumb_path_for_size(&self, sha256: &str, size: ThumbSize) -> PathBuf {
         let prefix = &sha256[..2.min(sha256.len())];
         let filename = match size {
-            ThumbSize::Md => format!("{}.jpg", sha256),
-            ThumbSize::Sm => format!("{}_sm.jpg", sha256),
-            ThumbSize::Lg => format!("{}_lg.jpg", sha256),
+            ThumbSize::Md => format!("{sha256}.jpg"),
+            ThumbSize::Sm => format!("{sha256}_sm.jpg"),
+            ThumbSize::Lg => format!("{sha256}_lg.jpg"),
         };
         self.thumb_dir.join(prefix).join(filename)
     }
@@ -144,12 +150,27 @@ impl MediaEngine {
             });
         }
 
+        let key = format!("{}_{}", item.sha256, size.as_str());
+        let key_lock = {
+            let mut map = self.thumb_inflight.lock().await;
+            if map.len() > 2048 {
+                map.retain(|_, v| Arc::strong_count(v) > 1);
+            }
+            map.entry(key)
+                .or_insert_with(|| Arc::new(tokio::sync::Mutex::new(())))
+                .clone()
+        };
+        let _inflight_guard = key_lock.lock().await;
+        if tokio::fs::try_exists(&target_path).await.unwrap_or(false) {
+            return Ok(Some(target_path));
+        }
+
         let _permit = self.thumb_semaphore.acquire().await?;
         if tokio::fs::try_exists(&target_path).await.unwrap_or(false) {
             return Ok(Some(target_path));
         }
 
-        let orig_path = self.original_path(&item.relative_path);
+        let orig_path = self.original_path(&item.relative_path)?;
         let quality = self.thumb_jpeg_quality;
         let ffmpeg_available = self.ffmpeg_available;
         let kind = item.kind;
@@ -160,7 +181,14 @@ impl MediaEngine {
                 ThumbSize::Sm => {
                     // Fast path: downscale already-oriented md thumbnail if available
                     if md_path.exists() {
-                        return generate_photo_thumbnail(&md_path, &target_for_task, 180, quality.min(80), 1).is_ok();
+                        return generate_photo_thumbnail(
+                            &md_path,
+                            &target_for_task,
+                            180,
+                            quality.min(80),
+                            1,
+                        )
+                        .is_ok();
                     }
                     if kind == MediaKind::Photo && orig_path.exists() {
                         let exif_meta = read_exif(&orig_path);
@@ -209,31 +237,34 @@ impl MediaEngine {
         }
     }
 
-    pub fn original_path(&self, relative_path: &str) -> PathBuf {
-        self.media_dir.join(relative_path)
+    pub fn original_path(&self, relative_path: &str) -> Result<PathBuf> {
+        let rel = Path::new(relative_path);
+        if relative_path.is_empty() || rel.components().any(|c| !matches!(c, Component::Normal(_)))
+        {
+            anyhow::bail!("Invalid relative media path");
+        }
+        Ok(self.media_dir.join(rel))
     }
 
     /// Ingest an uploaded file from a temporary path, checking `quota_bytes` only after SHA-256 deduplication.
     pub async fn ingest_uploaded_file_with_quota(
         &self,
-        temp_path: PathBuf,
-        original_filename: String,
-        owner_id: Option<String>,
+        temp_path: &Path,
+        original_filename: &str,
+        owner_id: &str,
         quota_bytes: Option<i64>,
     ) -> Result<MediaItem> {
-        let uid = owner_id.ok_or_else(|| anyhow::anyhow!("Owner ID is required for upload"))?;
-        let ext = Path::new(&original_filename)
+        let ext = Path::new(original_filename)
             .extension()
             .and_then(|e| e.to_str())
             .unwrap_or("")
             .to_lowercase();
 
-        let kind = classify_extension(&ext).ok_or_else(|| {
-            anyhow::anyhow!("Unsupported media file extension: .{}", ext)
-        })?;
+        let kind = classify_extension(&ext)
+            .ok_or_else(|| anyhow::anyhow!("Unsupported media file extension: .{ext}"))?;
 
         let sha256 = tokio::task::spawn_blocking({
-            let p = temp_path.clone();
+            let p = temp_path.to_path_buf();
             move || compute_sha256(&p)
         })
         .await??;
@@ -242,35 +273,34 @@ impl MediaEngine {
         let existing = tokio::task::spawn_blocking({
             let db = self.db.clone();
             let h = sha256.clone();
-            let owner = uid.clone();
+            let owner = owner_id.to_string();
             move || db.get_by_sha256_for_user(&h, &owner)
         })
         .await??;
         if let Some(existing) = existing {
-            let _ = tokio::fs::remove_file(&temp_path).await;
+            let _ = tokio::fs::remove_file(temp_path).await;
             return Ok(existing);
         }
 
         if let Some(quota) = quota_bytes {
-            let file_len = tokio::fs::metadata(&temp_path)
+            let file_len = tokio::fs::metadata(temp_path)
                 .await
-                .map(|m| m.len() as i64)
-                .unwrap_or(0);
+                .map_or(0, |m| i64::try_from(m.len()).unwrap_or(i64::MAX));
             let used = tokio::task::spawn_blocking({
                 let db = self.db.clone();
-                let owner = uid.clone();
+                let owner = owner_id.to_string();
                 move || db.get_user_used_bytes(&owner)
             })
             .await??;
             if used.saturating_add(file_len) > quota {
-                let _ = tokio::fs::remove_file(&temp_path).await;
+                let _ = tokio::fs::remove_file(temp_path).await;
                 return Err(anyhow::anyhow!("Storage quota exceeded"));
             }
         }
 
-        let safe_name = sanitize_filename(&original_filename);
+        let safe_name = sanitize_filename(original_filename);
         let now = TimeZone::UTC.to_datetime(Timestamp::now());
-        let rel_dir = format!("users/{}/{:04}/{:02}", uid, now.year(), now.month());
+        let rel_dir = format!("users/{owner_id}/{:04}/{:02}", now.year(), now.month());
         let dest_dir = self.media_dir.join(&rel_dir);
         tokio::fs::create_dir_all(&dest_dir).await?;
 
@@ -285,10 +315,10 @@ impl MediaEngine {
             }
         }
 
-        if tokio::fs::rename(&temp_path, &dest_path).await.is_err() {
+        if tokio::fs::rename(temp_path, &dest_path).await.is_err() {
             // Cross-device move (e.g. internal tmp -> USB3): stage to hidden dotfile first, then atomic rename
             let staging_path = dest_dir.join(format!(".tmp_{}", Uuid::new_v4().simple()));
-            if let Err(e) = tokio::fs::copy(&temp_path, &staging_path).await {
+            if let Err(e) = tokio::fs::copy(temp_path, &staging_path).await {
                 let _ = tokio::fs::remove_file(&staging_path).await;
                 return Err(e.into());
             }
@@ -296,10 +326,10 @@ impl MediaEngine {
                 let _ = tokio::fs::remove_file(&staging_path).await;
                 return Err(e.into());
             }
-            let _ = tokio::fs::remove_file(&temp_path).await;
+            let _ = tokio::fs::remove_file(temp_path).await;
         }
 
-        let rel_path = format!("{}/{}", rel_dir, dest_name);
+        let rel_path = format!("{rel_dir}/{dest_name}");
         self.index_file_at(IndexFileArgs {
             full_path: dest_path,
             rel_path,
@@ -307,7 +337,9 @@ impl MediaEngine {
             sha256,
             kind,
             ext,
-            owner_id: Some(uid),
+            owner_id: Some(owner_id.to_string()),
+            quota_bytes,
+            remove_on_error: true,
         })
         .await
     }
@@ -389,6 +421,8 @@ impl MediaEngine {
                 kind,
                 ext,
                 owner_id: Some(owner_id),
+                quota_bytes: None,
+                remove_on_error: false,
             })
             .await?;
         Ok(Some(item))
@@ -403,16 +437,19 @@ impl MediaEngine {
             kind,
             ext,
             owner_id,
+            quota_bytes,
+            remove_on_error,
         } = args;
-        let _permit = self.thumb_semaphore.acquire().await?;
+        let permit = self.thumb_semaphore.acquire().await?;
 
         let thumb_path = self.thumb_path(&sha256);
         let thumb_max_px = self.thumb_max_px;
         let thumb_jpeg_quality = self.thumb_jpeg_quality;
         let ffmpeg_available = self.ffmpeg_available;
+        let full_path_for_task = full_path.clone();
 
         let item = tokio::task::spawn_blocking(move || -> Result<MediaItem> {
-            let meta = std::fs::metadata(&full_path)?;
+            let meta = std::fs::metadata(&full_path_for_task)?;
             let size_bytes = meta.len() as i64;
             let file_mtime = meta
                 .modified()
@@ -432,26 +469,36 @@ impl MediaEngine {
 
             match kind {
                 MediaKind::Photo => {
-                    exif_meta = read_exif(&full_path);
-                    match generate_photo_thumbnail(&full_path, &thumb_path, thumb_max_px, thumb_jpeg_quality, exif_meta.orientation) {
+                    exif_meta = read_exif(&full_path_for_task);
+                    match generate_photo_thumbnail(
+                        &full_path_for_task,
+                        &thumb_path,
+                        thumb_max_px,
+                        thumb_jpeg_quality,
+                        exif_meta.orientation,
+                    ) {
                         Ok((w, h)) => {
                             width = Some(w as i32);
                             height = Some(h as i32);
                             has_thumb = true;
                         }
                         Err(e) => {
-                            warn!("Thumbnail generation failed for {:?}: {}", full_path, e);
+                            warn!(
+                                "Thumbnail generation failed for {:?}: {}",
+                                full_path_for_task, e
+                            );
                         }
                     }
                 }
                 MediaKind::Video => {
                     if ffmpeg_available {
-                        if let Some((w, h, dur)) = probe_video(&full_path) {
+                        if let Some((w, h, dur)) = probe_video(&full_path_for_task) {
                             width = w;
                             height = h;
                             duration_secs = dur;
                         }
-                        if generate_video_thumbnail(&full_path, &thumb_path, thumb_max_px) {
+                        if generate_video_thumbnail(&full_path_for_task, &thumb_path, thumb_max_px)
+                        {
                             has_thumb = true;
                         }
                     }
@@ -491,18 +538,49 @@ impl MediaEngine {
                 owner_id,
             })
         })
-        .await??;
+        .await;
+        drop(permit);
 
-        tokio::task::spawn_blocking({
+        let item = match item {
+            Ok(Ok(it)) => it,
+            Ok(Err(e)) => {
+                if remove_on_error {
+                    let _ = tokio::fs::remove_file(&full_path).await;
+                }
+                return Err(e);
+            }
+            Err(e) => {
+                if remove_on_error {
+                    let _ = tokio::fs::remove_file(&full_path).await;
+                }
+                return Err(e.into());
+            }
+        };
+
+        let insert_res = tokio::task::spawn_blocking({
             let db = self.db.clone();
             let it = item.clone();
-            move || db.insert_media(&it)
+            move || db.insert_media_with_quota(&it, quota_bytes)
         })
-        .await??;
+        .await?;
+        if let Err(e) = insert_res {
+            if remove_on_error {
+                let _ = tokio::fs::remove_file(&full_path).await;
+            }
+            let db = self.db.clone();
+            let sha = item.sha256.clone();
+            if matches!(
+                tokio::task::spawn_blocking(move || db.count_media_by_sha256(&sha)).await,
+                Ok(Ok(0))
+            ) {
+                self.remove_all_thumbs(&item.sha256).await;
+            }
+            return Err(e);
+        }
         Ok(item)
     }
 
-    /// Walk `media_dir/users` and index any new media files (coalesced via scan_lock).
+    /// Walk `media_dir/users` and index any new media files (coalesced via `scan_lock`).
     pub async fn scan_directory(&self) -> Result<usize> {
         let users_dir = self.media_dir.join("users");
         self.scan_root_path(users_dir).await
@@ -522,14 +600,13 @@ impl MediaEngine {
             WalkDir::new(&dir)
                 .follow_links(false)
                 .into_iter()
-                .filter_map(|e| e.ok())
+                .filter_map(std::result::Result::ok)
                 .filter(|e| e.file_type().is_file())
-                .map(|e| e.into_path())
+                .map(walkdir::DirEntry::into_path)
                 .filter(|p| {
                     !p.file_name()
                         .and_then(|n| n.to_str())
-                        .map(|n| n.starts_with('.'))
-                        .unwrap_or(false)
+                        .is_some_and(|n| n.starts_with('.'))
                 })
                 .collect()
         })
@@ -708,7 +785,7 @@ fn read_exif(path: &Path) -> ExifMeta {
     }
     if let Some(f) = exif.get_field(Tag::PhotographicSensitivity, In::PRIMARY) {
         if let Value::Short(ref v) = f.value {
-            meta.iso = v.first().map(|&x| x as i32);
+            meta.iso = v.first().map(|&x| i32::from(x));
         }
     }
     if let Some(f) = exif.get_field(Tag::FNumber, In::PRIMARY) {
@@ -723,7 +800,7 @@ fn read_exif(path: &Path) -> ExifMeta {
     if let Some(f) = exif.get_field(Tag::Orientation, In::PRIMARY) {
         if let Value::Short(ref v) = f.value {
             if let Some(&o) = v.first() {
-                meta.orientation = o as u32;
+                meta.orientation = u32::from(o);
             }
         }
     }
@@ -785,7 +862,14 @@ fn generate_photo_thumbnail(
     jpeg_quality: u8,
     orientation: u32,
 ) -> Result<(u32, u32)> {
-    let img = image::open(src)?;
+    let mut limits = Limits::default();
+    limits.max_alloc = Some(128 * 1024 * 1024);
+    limits.max_image_width = Some(24_000);
+    limits.max_image_height = Some(24_000);
+
+    let mut reader = ImageReader::open(src)?.with_guessed_format()?;
+    reader.limits(limits);
+    let img = reader.decode()?;
     let img = apply_exif_orientation(img, orientation);
     let orig_w = img.width();
     let orig_h = img.height();
@@ -859,13 +943,12 @@ fn generate_video_thumbnail(src: &Path, dest: &Path, max_px: u32) -> bool {
     if let Some(parent) = dest.parent() {
         let _ = std::fs::create_dir_all(parent);
     }
-    let scale = format!("scale='min({},iw)':-2", max_px);
+    let scale = format!("scale='min({max_px},iw)':-2");
     Command::new("ffmpeg")
         .args(["-y", "-ss", "00:00:01", "-i"])
         .arg(src)
         .args(["-vframes", "1", "-vf", &scale, "-q:v", "4"])
         .arg(dest)
         .output()
-        .map(|o| o.status.success() && dest.exists())
-        .unwrap_or(false)
+        .is_ok_and(|o| o.status.success() && dest.exists())
 }

@@ -27,7 +27,7 @@ pub struct RuntimeTuning {
     pub blocking_workers: usize,
     /// Max concurrent thumbnail/EXIF decode jobs (prevents OOM on 3.5 GiB RAM)
     pub thumb_concurrency: usize,
-    /// SQLite page cache size in KiB (negative value passed to PRAGMA cache_size)
+    /// SQLite page cache size in KiB (negative value passed to PRAGMA `cache_size`)
     pub sqlite_cache_kb: i64,
     /// Chunk size in bytes for HTTP Range media streaming
     pub stream_chunk_bytes: usize,
@@ -56,7 +56,8 @@ impl DeviceProfile {
         let total_swap_mb = sys.total_swap() / (1024 * 1024);
 
         let disks = Disks::new_with_refreshed_list();
-        let canonical_dir = std::fs::canonicalize(data_dir).unwrap_or_else(|_| data_dir.to_path_buf());
+        let canonical_dir =
+            std::fs::canonicalize(data_dir).unwrap_or_else(|_| data_dir.to_path_buf());
         let best_disk = disks
             .iter()
             .filter(|d| canonical_dir.starts_with(d.mount_point()))
@@ -126,9 +127,10 @@ fn compute_tuning(cpu_cores: usize, total_ram_mb: u64) -> RuntimeTuning {
 }
 
 fn which_binary(name: &str) -> bool {
-    std::process::Command::new("which")
-        .arg(name)
-        .output()
-        .map(|o| o.status.success())
-        .unwrap_or(false)
+    std::process::Command::new(name)
+        .arg("-version")
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null())
+        .status()
+        .is_ok_and(|s| s.success())
 }

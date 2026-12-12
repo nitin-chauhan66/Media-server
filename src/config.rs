@@ -25,6 +25,8 @@ pub struct ServerConfig {
     pub max_upload_mb: usize,
     /// Optional CORS allowed origins (empty = same-origin only, no wildcard CORS)
     pub cors_allowed_origins: Vec<String>,
+    /// Optional trusted reverse-proxy IP addresses allowed to supply X-Forwarded-For / X-Real-IP / X-Forwarded-Proto
+    pub trusted_proxies: Vec<String>,
 }
 
 impl Default for ServerConfig {
@@ -34,6 +36,7 @@ impl Default for ServerConfig {
             port: 8181,
             max_upload_mb: 4096,
             cors_allowed_origins: Vec::new(),
+            trusted_proxies: Vec::new(),
         }
     }
 }
@@ -49,7 +52,7 @@ pub struct StorageConfig {
     pub thumb_dir: Option<PathBuf>,
     /// Optional override for temp upload directory
     pub temp_dir: Option<PathBuf>,
-    /// Automatically scan media_dir for unindexed files when the server starts
+    /// Automatically scan `media_dir` for unindexed files when the server starts
     pub scan_on_startup: bool,
 }
 
@@ -134,7 +137,7 @@ pub struct BootstrapUser {
     pub display_name: Option<String>,
     #[serde(default)]
     pub is_admin: bool,
-    /// If true, updates the user's password/display_name when the username already exists
+    /// If true, updates the user's `password/display_name` when the username already exists
     #[serde(default)]
     pub sync_existing: bool,
 }
@@ -143,11 +146,11 @@ impl AppConfig {
     /// Parse a single-document YAML string safely (pure-Rust parser, unknown fields denied) and validate.
     pub fn from_yaml_str(raw: &str) -> Result<Self> {
         if raw.len() as u64 > MAX_CONFIG_BYTES {
-            bail!("YAML configuration exceeds {} bytes limit", MAX_CONFIG_BYTES);
+            bail!("YAML configuration exceeds {MAX_CONFIG_BYTES} bytes limit");
         }
 
         let docs = serde_yaml_rust2::Deserializer::from_str_documents(raw)
-            .map_err(|e| anyhow::anyhow!("Invalid YAML syntax: {}", e))?;
+            .map_err(|e| anyhow::anyhow!("Invalid YAML syntax: {e}"))?;
 
         if docs.len() > 1 {
             bail!(
@@ -157,8 +160,9 @@ impl AppConfig {
         }
 
         let cfg = match docs.into_iter().next() {
-            Some(de) => AppConfig::deserialize(de)
-                .map_err(|e| anyhow::anyhow!("YAML schema error: {}", e))?,
+            Some(de) => {
+                AppConfig::deserialize(de).map_err(|e| anyhow::anyhow!("YAML schema error: {e}"))?
+            }
             None => AppConfig::default(),
         };
 
@@ -168,59 +172,55 @@ impl AppConfig {
 
     /// Load config from explicit path, or `./config.yaml` / `./config.yml` if present, else defaults.
     pub fn load(explicit_path: Option<&Path>) -> Result<(Self, Option<PathBuf>)> {
-        let candidate = match explicit_path {
-            Some(p) => {
-                if !p.exists() {
-                    bail!("Config file not found: {}", p.display());
-                }
-                Some(p.to_path_buf())
+        let candidate = if let Some(p) = explicit_path {
+            if !p.exists() {
+                bail!("Config file not found: {}", p.display());
             }
-            None => {
-                let yaml = PathBuf::from("config.yaml");
-                let yml = PathBuf::from("config.yml");
-                if yaml.exists() {
-                    Some(yaml)
-                } else if yml.exists() {
-                    Some(yml)
-                } else {
-                    None
-                }
+            Some(p.to_path_buf())
+        } else {
+            let yaml_path = PathBuf::from("config.yaml");
+            let short_yaml_path = PathBuf::from("config.yml");
+            if yaml_path.exists() {
+                Some(yaml_path)
+            } else if short_yaml_path.exists() {
+                Some(short_yaml_path)
+            } else {
+                None
             }
         };
 
-        match candidate {
-            Some(path) => {
-                let meta = std::fs::metadata(&path)
-                    .with_context(|| format!("Failed to stat config file {}", path.display()))?;
-                if meta.len() > MAX_CONFIG_BYTES {
-                    bail!(
-                        "Config file {} ({} bytes) exceeds {} byte limit",
-                        path.display(),
-                        meta.len(),
-                        MAX_CONFIG_BYTES
-                    );
-                }
-                let raw = std::fs::read_to_string(&path)
-                    .with_context(|| format!("Failed to read config file {}", path.display()))?;
-                let cfg = Self::from_yaml_str(&raw)
-                    .with_context(|| format!("Validation failed for {}", path.display()))?;
-                Ok((cfg, Some(path)))
+        if let Some(path) = candidate {
+            let meta = std::fs::metadata(&path)
+                .with_context(|| format!("Failed to stat config file {}", path.display()))?;
+            if meta.len() > MAX_CONFIG_BYTES {
+                bail!(
+                    "Config file {} ({} bytes) exceeds {} byte limit",
+                    path.display(),
+                    meta.len(),
+                    MAX_CONFIG_BYTES
+                );
             }
-            None => {
-                let cfg = AppConfig::default();
-                cfg.validate()?;
-                Ok((cfg, None))
-            }
+            let raw = std::fs::read_to_string(&path)
+                .with_context(|| format!("Failed to read config file {}", path.display()))?;
+            let cfg = Self::from_yaml_str(&raw)
+                .with_context(|| format!("Validation failed for {}", path.display()))?;
+            Ok((cfg, Some(path)))
+        } else {
+            let cfg = AppConfig::default();
+            cfg.validate()?;
+            Ok((cfg, None))
         }
     }
 
     /// Validate all configuration values and constraints.
     pub fn validate(&self) -> Result<()> {
         // Server validation
-        self.server
-            .host
-            .parse::<IpAddr>()
-            .with_context(|| format!("server.host '{}' is not a valid IP address", self.server.host))?;
+        self.server.host.parse::<IpAddr>().with_context(|| {
+            format!(
+                "server.host '{}' is not a valid IP address",
+                self.server.host
+            )
+        })?;
         if self.server.port == 0 {
             bail!("server.port must be between 1 and 65535");
         }
@@ -231,10 +231,14 @@ impl AppConfig {
             let trimmed = origin.trim();
             if !(trimmed.starts_with("http://") || trimmed.starts_with("https://")) {
                 bail!(
-                    "server.cors_allowed_origins entry '{}' must start with http:// or https://",
-                    origin
+                    "server.cors_allowed_origins entry '{origin}' must start with http:// or https://"
                 );
             }
+        }
+        for proxy in &self.server.trusted_proxies {
+            proxy.trim().parse::<IpAddr>().with_context(|| {
+                format!("server.trusted_proxies entry '{proxy}' is not a valid IP address")
+            })?;
         }
 
         // Storage path validation
@@ -297,7 +301,7 @@ impl AppConfig {
         let mut seen_users = HashSet::new();
         for (idx, u) in self.auth.bootstrap_users.iter().enumerate() {
             let uname = u.username.trim();
-            if uname.len() < 3 || uname.chars().any(|c| c.is_control()) {
+            if uname.len() < 3 || uname.chars().any(char::is_control) {
                 bail!(
                     "auth.bootstrap_users[{}].username '{}' must be at least 3 non-control characters",
                     idx,
@@ -305,16 +309,11 @@ impl AppConfig {
                 );
             }
             if !seen_users.insert(uname.to_lowercase()) {
-                bail!(
-                    "Duplicate username '{}' in auth.bootstrap_users",
-                    uname
-                );
+                bail!("Duplicate username '{uname}' in auth.bootstrap_users");
             }
             if u.password.len() < 6 {
                 bail!(
-                    "auth.bootstrap_users[{}].password for '{}' must be at least 6 characters",
-                    idx,
-                    uname
+                    "auth.bootstrap_users[{idx}].password for '{uname}' must be at least 6 characters"
                 );
             }
         }
@@ -358,10 +357,10 @@ impl AppConfig {
 fn validate_path(field: &str, path: &Path) -> Result<()> {
     let s = path.to_string_lossy();
     if s.trim().is_empty() {
-        bail!("{} cannot be empty", field);
+        bail!("{field} cannot be empty");
     }
     if s.contains('\0') {
-        bail!("{} contains invalid NUL byte", field);
+        bail!("{field} contains invalid NUL byte");
     }
     Ok(())
 }

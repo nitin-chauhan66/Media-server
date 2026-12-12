@@ -4,28 +4,30 @@ use crate::auth::{
 };
 use crate::db::Database;
 use crate::hardware::DeviceProfile;
-use crate::media::{MediaEngine, ThumbSize};
+use crate::media::{classify_extension, MediaEngine, ThumbSize};
 use crate::models::{
     AlbumItemsRequest, AuthSettingsRequest, BatchMediaRequest, ChangePasswordRequest,
     CheckHashesRequest, CheckHashesResponse, CreateAlbumRequest, CreateInviteRequest,
-    CreateShareLinkRequest, CreateUserRequest, LoginRequest, MediaItem, MediaQuery,
-    MediaSyncQuery, RegisterRequest, SetupRequest, ShareAlbumRequest, ThumbSizeQuery,
-    UpdateAlbumRequest, UpdateMediaRequest, UpdateUserRequest,
+    CreateShareLinkRequest, CreateUserRequest, LoginRequest, MediaItem, MediaQuery, MediaSyncQuery,
+    RegisterRequest, SetupRequest, ShareAlbumRequest, ThumbSizeQuery, UpdateAlbumRequest,
+    UpdateMediaRequest, UpdateUserRequest,
 };
 use axum::{
     body::Body,
-    extract::{DefaultBodyLimit, Multipart, Path, Query, State},
+    extract::{ConnectInfo, DefaultBodyLimit, Multipart, Path, Query, Request, State},
     http::{header, HeaderMap, HeaderValue, Method, StatusCode},
+    middleware::{self, Next},
     response::{Html, IntoResponse, Response},
     routing::{delete, get, patch, post},
     Json, Router,
 };
-use jiff::{SignedDuration, Timestamp};
 use image::codecs::png::PngEncoder;
 use image::{ColorType, ImageEncoder, Rgba, RgbaImage};
+use jiff::{SignedDuration, Timestamp};
 use serde_json::json;
 use std::collections::HashMap;
-use std::path::PathBuf;
+use std::net::{IpAddr, SocketAddr};
+use std::path::{Path as StdPath, PathBuf};
 use std::sync::{Arc, Mutex, OnceLock};
 use std::time::{Duration as StdDuration, Instant};
 use tokio::io::{AsyncReadExt, AsyncSeekExt, AsyncWriteExt, SeekFrom};
@@ -34,6 +36,7 @@ use tower_http::cors::{AllowOrigin, CorsLayer};
 use uuid::Uuid;
 
 const MAX_LOGIN_FAILURES: usize = 10;
+const MAX_IP_LOGIN_FAILURES: usize = 30;
 const LOGIN_WINDOW: StdDuration = StdDuration::from_secs(300);
 
 #[derive(Default)]
@@ -43,11 +46,15 @@ pub struct LoginRateLimiter {
 
 impl LoginRateLimiter {
     pub fn check_limited(&self, key: &str) -> Option<u64> {
+        self.check_limited_with_max(key, MAX_LOGIN_FAILURES)
+    }
+
+    pub fn check_limited_with_max(&self, key: &str, max_failures: usize) -> Option<u64> {
         let now = Instant::now();
         let mut map = self.attempts.lock().ok()?;
         let entries = map.entry(key.to_string()).or_default();
         entries.retain(|t| now.duration_since(*t) < LOGIN_WINDOW);
-        if entries.len() >= MAX_LOGIN_FAILURES {
+        if entries.len() >= max_failures {
             let oldest = entries.first().copied().unwrap_or(now);
             let wait = LOGIN_WINDOW
                 .saturating_sub(now.duration_since(oldest))
@@ -92,7 +99,9 @@ pub struct AppState {
     pub max_upload_bytes: usize,
     pub config_path: Option<PathBuf>,
     pub cors_allowed_origins: Vec<String>,
+    pub trusted_proxies: Vec<IpAddr>,
     pub login_limiter: Arc<LoginRateLimiter>,
+    pub auth_hash_semaphore: Arc<tokio::sync::Semaphore>,
 }
 
 pub fn build_router(state: Arc<AppState>) -> Router {
@@ -159,10 +168,7 @@ pub fn build_router(state: Arc<AppState>) -> Router {
         .route("/api/albums", get(list_albums).post(create_album))
         .route("/api/albums/:id", delete(delete_album).patch(update_album))
         .route("/api/albums/:id/items", post(add_album_items))
-        .route(
-            "/api/albums/:id/items/:media_id",
-            delete(remove_album_item),
-        )
+        .route("/api/albums/:id/items/:media_id", delete(remove_album_item))
         .route(
             "/api/albums/:id/shares",
             get(list_album_shares).post(add_album_share),
@@ -193,16 +199,42 @@ pub fn build_router(state: Arc<AppState>) -> Router {
                     header::RANGE,
                     header::IF_NONE_MATCH,
                 ])
-                .expose_headers([
-                    header::ETAG,
-                    header::CONTENT_RANGE,
-                    header::ACCEPT_RANGES,
-                ])
+                .expose_headers([header::ETAG, header::CONTENT_RANGE, header::ACCEPT_RANGES])
                 .allow_credentials(true),
         )
     };
 
-    router.with_state(state)
+    router
+        .layer(middleware::from_fn(security_headers))
+        .with_state(state)
+}
+
+async fn security_headers(req: Request, next: Next) -> Response {
+    let mut res = next.run(req).await;
+    let headers = res.headers_mut();
+    headers
+        .entry(header::X_CONTENT_TYPE_OPTIONS)
+        .or_insert_with(|| HeaderValue::from_static("nosniff"));
+    headers
+        .entry(header::X_FRAME_OPTIONS)
+        .or_insert_with(|| HeaderValue::from_static("DENY"));
+    headers
+        .entry(header::REFERRER_POLICY)
+        .or_insert_with(|| HeaderValue::from_static("same-origin"));
+    headers
+        .entry(header::CONTENT_SECURITY_POLICY)
+        .or_insert_with(|| {
+            HeaderValue::from_static(
+                "default-src 'self'; img-src 'self' data: blob:; media-src 'self' blob:; style-src 'self' 'unsafe-inline'; script-src 'self' 'unsafe-inline'; frame-ancestors 'none'",
+            )
+        });
+    res
+}
+
+fn build_response(builder: axum::http::response::Builder, body: Body) -> Response {
+    builder
+        .body(body)
+        .unwrap_or_else(|_| StatusCode::INTERNAL_SERVER_ERROR.into_response())
 }
 
 async fn serve_ui() -> Html<&'static str> {
@@ -240,15 +272,16 @@ async fn serve_manifest() -> Response {
             }
         ]
     });
-    Response::builder()
-        .status(StatusCode::OK)
-        .header(
-            header::CONTENT_TYPE,
-            "application/manifest+json; charset=utf-8",
-        )
-        .header(header::CACHE_CONTROL, "public, max-age=3600")
-        .body(Body::from(manifest.to_string()))
-        .unwrap()
+    build_response(
+        Response::builder()
+            .status(StatusCode::OK)
+            .header(
+                header::CONTENT_TYPE,
+                "application/manifest+json; charset=utf-8",
+            )
+            .header(header::CACHE_CONTROL, "public, max-age=3600"),
+        Body::from(manifest.to_string()),
+    )
 }
 
 async fn serve_sw() -> Response {
@@ -287,44 +320,51 @@ self.addEventListener("fetch", (event) => {
   );
 });
 "#;
-    Response::builder()
-        .status(StatusCode::OK)
-        .header(header::CONTENT_TYPE, "application/javascript; charset=utf-8")
-        .header(header::CACHE_CONTROL, "no-cache")
-        .body(Body::from(SW_JS))
-        .unwrap()
+    build_response(
+        Response::builder()
+            .status(StatusCode::OK)
+            .header(
+                header::CONTENT_TYPE,
+                "application/javascript; charset=utf-8",
+            )
+            .header(header::CACHE_CONTROL, "no-cache"),
+        Body::from(SW_JS),
+    )
 }
 
 async fn serve_icon_svg() -> Response {
     const SVG: &str = r##"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" fill="none"><rect width="24" height="24" rx="6" fill="#ffffff"/><path d="M12 3a4.5 4.5 0 0 1 4.5 4.5V12H12V3z" fill="#EA4335"/><path d="M21 12a4.5 4.5 0 0 1-4.5 4.5H12V12h9z" fill="#FBBC04"/><path d="M12 21a4.5 4.5 0 0 1-4.5-4.5V12H12v9z" fill="#34A853"/><path d="M3 12a4.5 4.5 0 0 1 4.5-4.5H12V12H3z" fill="#4285F4"/></svg>"##;
-    Response::builder()
-        .status(StatusCode::OK)
-        .header(header::CONTENT_TYPE, "image/svg+xml; charset=utf-8")
-        .header(header::CACHE_CONTROL, "public, max-age=86400")
-        .body(Body::from(SVG))
-        .unwrap()
+    build_response(
+        Response::builder()
+            .status(StatusCode::OK)
+            .header(header::CONTENT_TYPE, "image/svg+xml; charset=utf-8")
+            .header(header::CACHE_CONTROL, "public, max-age=86400"),
+        Body::from(SVG),
+    )
 }
 
 async fn serve_icon_192() -> Response {
     static ICON: OnceLock<Vec<u8>> = OnceLock::new();
     let bytes = ICON.get_or_init(|| render_pinwheel_png(192));
-    Response::builder()
-        .status(StatusCode::OK)
-        .header(header::CONTENT_TYPE, "image/png")
-        .header(header::CACHE_CONTROL, "public, max-age=86400")
-        .body(Body::from(bytes.clone()))
-        .unwrap()
+    build_response(
+        Response::builder()
+            .status(StatusCode::OK)
+            .header(header::CONTENT_TYPE, "image/png")
+            .header(header::CACHE_CONTROL, "public, max-age=86400"),
+        Body::from(bytes.clone()),
+    )
 }
 
 async fn serve_icon_512() -> Response {
     static ICON: OnceLock<Vec<u8>> = OnceLock::new();
     let bytes = ICON.get_or_init(|| render_pinwheel_png(512));
-    Response::builder()
-        .status(StatusCode::OK)
-        .header(header::CONTENT_TYPE, "image/png")
-        .header(header::CACHE_CONTROL, "public, max-age=86400")
-        .body(Body::from(bytes.clone()))
-        .unwrap()
+    build_response(
+        Response::builder()
+            .status(StatusCode::OK)
+            .header(header::CONTENT_TYPE, "image/png")
+            .header(header::CACHE_CONTROL, "public, max-age=86400"),
+        Body::from(bytes.clone()),
+    )
 }
 
 fn render_pinwheel_png(size: u32) -> Vec<u8> {
@@ -366,7 +406,21 @@ async fn health_check() -> impl IntoResponse {
     Json(json!({ "status": "ok", "service": "lumina-media" }))
 }
 
-fn is_https_request(headers: &HeaderMap) -> bool {
+fn is_trusted_proxy(peer: Option<SocketAddr>, trusted_proxies: &[IpAddr]) -> bool {
+    let Some(addr) = peer else {
+        return false;
+    };
+    trusted_proxies.contains(&addr.ip())
+}
+
+fn is_https_request(
+    headers: &HeaderMap,
+    peer: Option<SocketAddr>,
+    trusted_proxies: &[IpAddr],
+) -> bool {
+    if !is_trusted_proxy(peer, trusted_proxies) {
+        return false;
+    }
     if let Some(proto) = headers
         .get("x-forwarded-proto")
         .and_then(|v| v.to_str().ok())
@@ -383,15 +437,20 @@ fn is_https_request(headers: &HeaderMap) -> bool {
     false
 }
 
-fn build_session_cookie(headers: &HeaderMap, raw_token: &str, max_age_secs: i64) -> String {
-    let secure = if is_https_request(headers) {
+fn build_session_cookie(
+    headers: &HeaderMap,
+    peer: Option<SocketAddr>,
+    trusted_proxies: &[IpAddr],
+    raw_token: &str,
+    max_age_secs: i64,
+) -> String {
+    let secure = if is_https_request(headers, peer, trusted_proxies) {
         "; Secure"
     } else {
         ""
     };
     format!(
-        "{}={}; HttpOnly; Path=/; SameSite=Lax; Max-Age={}{}",
-        SESSION_COOKIE_NAME, raw_token, max_age_secs, secure
+        "{SESSION_COOKIE_NAME}={raw_token}; HttpOnly; Path=/; SameSite=Lax; Max-Age={max_age_secs}{secure}"
     )
 }
 
@@ -442,11 +501,12 @@ async fn update_auth_settings(
 
 async fn auth_setup(
     State(state): State<Arc<AppState>>,
+    peer: Option<ConnectInfo<SocketAddr>>,
     headers: HeaderMap,
     Json(req): Json<SetupRequest>,
 ) -> Result<Response, AppError> {
     let username = req.username.trim().to_string();
-    if username.len() < 3 || username.chars().any(|c| c.is_control()) {
+    if username.len() < 3 || username.chars().any(char::is_control) {
         return Ok((
             StatusCode::BAD_REQUEST,
             Json(json!({ "error": "Username must be at least 3 valid characters" })),
@@ -467,9 +527,21 @@ async fn auth_setup(
         .map(|s| s.trim().to_string())
         .filter(|s| !s.is_empty());
 
+    let _hash_permit = state
+        .auth_hash_semaphore
+        .acquire()
+        .await
+        .map_err(|e| AppError(e.into()))?;
+
     let db = state.db.clone();
     let mem_kib = state.argon2_memory_kib;
     let ttl_secs = state.session_ttl_secs;
+
+    let _hash_permit = state
+        .auth_hash_semaphore
+        .acquire()
+        .await
+        .map_err(|e| AppError(e.into()))?;
 
     // Atomically enforce single initial admin inside BEGIN IMMEDIATE transaction
     let created = tokio::task::spawn_blocking(move || -> anyhow::Result<Option<_>> {
@@ -493,30 +565,67 @@ async fn auth_setup(
             .into_response());
     };
 
-    let cookie = build_session_cookie(&headers, &raw_token, ttl_secs);
-    Ok(Response::builder()
-        .status(StatusCode::CREATED)
-        .header(header::SET_COOKIE, cookie)
-        .header(header::CONTENT_TYPE, "application/json")
-        .body(Body::from(
-            json!({ "user": user, "token": raw_token }).to_string(),
-        ))
-        .unwrap())
+    let cookie = build_session_cookie(
+        &headers,
+        peer.map(|ConnectInfo(a)| a),
+        &state.trusted_proxies,
+        &raw_token,
+        ttl_secs,
+    );
+    Ok(build_response(
+        Response::builder()
+            .status(StatusCode::CREATED)
+            .header(header::SET_COOKIE, cookie)
+            .header(header::CONTENT_TYPE, "application/json"),
+        Body::from(json!({ "user": user, "token": raw_token }).to_string()),
+    ))
 }
 
-fn rate_limit_key(headers: &HeaderMap, username: &str) -> String {
-    let client_ip = headers
-        .get("x-forwarded-for")
-        .or_else(|| headers.get("x-real-ip"))
-        .and_then(|v| v.to_str().ok())
-        .and_then(|s| s.split(',').next())
-        .map(|s| s.trim())
-        .unwrap_or("direct");
+fn rate_limit_key(
+    headers: &HeaderMap,
+    peer: Option<SocketAddr>,
+    trusted_proxies: &[IpAddr],
+    username: &str,
+) -> String {
+    let client_ip = if is_trusted_proxy(peer, trusted_proxies) {
+        headers
+            .get("x-forwarded-for")
+            .and_then(|v| v.to_str().ok())
+            .and_then(|s| {
+                s.split(',')
+                    .rev()
+                    .map(str::trim)
+                    .filter(|entry| !entry.is_empty())
+                    .find(|entry| {
+                        entry
+                            .parse::<IpAddr>()
+                            .map_or(true, |ip| !trusted_proxies.contains(&ip))
+                    })
+                    .or_else(|| {
+                        s.split(',')
+                            .rev()
+                            .map(str::trim)
+                            .find(|entry| !entry.is_empty())
+                    })
+            })
+            .or_else(|| {
+                headers
+                    .get("x-real-ip")
+                    .and_then(|v| v.to_str().ok())
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+            })
+            .map(str::to_string)
+            .unwrap_or_else(|| peer.map_or_else(|| "direct".to_string(), |a| a.ip().to_string()))
+    } else {
+        peer.map_or_else(|| "direct".to_string(), |a| a.ip().to_string())
+    };
     format!("{}:{}", client_ip, username.to_lowercase())
 }
 
 async fn auth_login(
     State(state): State<Arc<AppState>>,
+    peer: Option<ConnectInfo<SocketAddr>>,
     headers: HeaderMap,
     Json(req): Json<LoginRequest>,
 ) -> Result<Response, AppError> {
@@ -530,18 +639,31 @@ async fn auth_login(
             .into_response());
     }
 
-    let key = rate_limit_key(&headers, &username);
-    if let Some(wait_secs) = state.login_limiter.check_limited(&key) {
-        return Ok(Response::builder()
-            .status(StatusCode::TOO_MANY_REQUESTS)
-            .header(header::RETRY_AFTER, wait_secs.to_string())
-            .header(header::CONTENT_TYPE, "application/json")
-            .body(Body::from(
-                json!({ "error": format!("Too many failed login attempts. Try again in {}s.", wait_secs) })
+    let peer_addr = peer.map(|ConnectInfo(a)| a);
+    let key = rate_limit_key(&headers, peer_addr, &state.trusted_proxies, &username);
+    let ip_key = rate_limit_key(&headers, peer_addr, &state.trusted_proxies, "__ip__");
+    if let Some(wait_secs) = state.login_limiter.check_limited(&key).or_else(|| {
+        state
+            .login_limiter
+            .check_limited_with_max(&ip_key, MAX_IP_LOGIN_FAILURES)
+    }) {
+        return Ok(build_response(
+            Response::builder()
+                .status(StatusCode::TOO_MANY_REQUESTS)
+                .header(header::RETRY_AFTER, wait_secs.to_string())
+                .header(header::CONTENT_TYPE, "application/json"),
+            Body::from(
+                json!({ "error": format!("Too many failed login attempts. Try again in {wait_secs}s.") })
                     .to_string(),
-            ))
-            .unwrap());
+            ),
+        ));
     }
+
+    let _hash_permit = state
+        .auth_hash_semaphore
+        .acquire()
+        .await
+        .map_err(|e| AppError(e.into()))?;
 
     let db = state.db.clone();
     let ttl_secs = state.session_ttl_secs;
@@ -562,6 +684,7 @@ async fn auth_login(
 
     let Some((user, raw_token)) = result else {
         state.login_limiter.record_failure(&key);
+        state.login_limiter.record_failure(&ip_key);
         return Ok((
             StatusCode::UNAUTHORIZED,
             Json(json!({ "error": "Invalid username or password" })),
@@ -570,19 +693,25 @@ async fn auth_login(
     };
 
     state.login_limiter.clear(&key);
-    let cookie = build_session_cookie(&headers, &raw_token, ttl_secs);
-    Ok(Response::builder()
-        .status(StatusCode::OK)
-        .header(header::SET_COOKIE, cookie)
-        .header(header::CONTENT_TYPE, "application/json")
-        .body(Body::from(
-            json!({ "user": user, "token": raw_token }).to_string(),
-        ))
-        .unwrap())
+    let cookie = build_session_cookie(
+        &headers,
+        peer_addr,
+        &state.trusted_proxies,
+        &raw_token,
+        ttl_secs,
+    );
+    Ok(build_response(
+        Response::builder()
+            .status(StatusCode::OK)
+            .header(header::SET_COOKIE, cookie)
+            .header(header::CONTENT_TYPE, "application/json"),
+        Body::from(json!({ "user": user, "token": raw_token }).to_string()),
+    ))
 }
 
 async fn auth_logout(
     State(state): State<Arc<AppState>>,
+    peer: Option<ConnectInfo<SocketAddr>>,
     headers: HeaderMap,
 ) -> Result<Response, AppError> {
     if let Some(raw_token) = extract_token_from_headers(&headers) {
@@ -591,13 +720,20 @@ async fn auth_logout(
         let _ = tokio::task::spawn_blocking(move || db.delete_session(&token_hash)).await;
     }
 
-    let cookie = build_session_cookie(&headers, "", 0);
-    Ok(Response::builder()
-        .status(StatusCode::OK)
-        .header(header::SET_COOKIE, cookie)
-        .header(header::CONTENT_TYPE, "application/json")
-        .body(Body::from(json!({ "logged_out": true }).to_string()))
-        .unwrap())
+    let cookie = build_session_cookie(
+        &headers,
+        peer.map(|ConnectInfo(a)| a),
+        &state.trusted_proxies,
+        "",
+        0,
+    );
+    Ok(build_response(
+        Response::builder()
+            .status(StatusCode::OK)
+            .header(header::SET_COOKIE, cookie)
+            .header(header::CONTENT_TYPE, "application/json"),
+        Body::from(json!({ "logged_out": true }).to_string()),
+    ))
 }
 
 async fn auth_me(AuthUser(user): AuthUser) -> impl IntoResponse {
@@ -617,6 +753,12 @@ async fn auth_change_password(
         )
             .into_response());
     }
+
+    let _hash_permit = state
+        .auth_hash_semaphore
+        .acquire()
+        .await
+        .map_err(|e| AppError(e.into()))?;
 
     let db = state.db.clone();
     let uid = user.id.clone();
@@ -681,13 +823,21 @@ async fn create_user(
             .into_response());
     }
     let username = req.username.trim().to_string();
-    if username.len() < 3 || username.chars().any(|c| c.is_control()) || req.password.len() < 6 {
+    if username.len() < 3 || username.chars().any(char::is_control) || req.password.len() < 6 {
         return Ok((
             StatusCode::BAD_REQUEST,
-            Json(json!({ "error": "Username (>=3 valid chars) and password (>=6 chars) required" })),
+            Json(
+                json!({ "error": "Username (>=3 valid chars) and password (>=6 chars) required" }),
+            ),
         )
             .into_response());
     }
+    let _hash_permit = state
+        .auth_hash_semaphore
+        .acquire()
+        .await
+        .map_err(|e| AppError(e.into()))?;
+
     let db = state.db.clone();
     let display_name = req
         .display_name
@@ -698,7 +848,13 @@ async fn create_user(
     let mem_kib = state.argon2_memory_kib;
     let created = tokio::task::spawn_blocking(move || -> anyhow::Result<_> {
         let hash = hash_password_with_memory(&req.password, mem_kib)?;
-        db.create_user_with_quota(&username, display_name.as_deref(), &hash, is_admin, quota_bytes)
+        db.create_user_with_quota(
+            &username,
+            display_name.as_deref(),
+            &hash,
+            is_admin,
+            quota_bytes,
+        )
     })
     .await?;
 
@@ -718,6 +874,12 @@ async fn update_user(
     Path(id): Path<String>,
     Json(req): Json<UpdateUserRequest>,
 ) -> Result<impl IntoResponse, AppError> {
+    enum AdminOp<T> {
+        Ok(T),
+        NotFound,
+        BadRequest(&'static str),
+    }
+
     if !user.is_admin {
         return Ok((
             StatusCode::FORBIDDEN,
@@ -735,60 +897,61 @@ async fn update_user(
         }
     }
 
-    enum AdminOp<T> {
-        Ok(T),
-        NotFound,
-        BadRequest(&'static str),
-    }
+    let _hash_permit = state
+        .auth_hash_semaphore
+        .acquire()
+        .await
+        .map_err(|e| AppError(e.into()))?;
 
     let db = state.db.clone();
     let mem_kib = state.argon2_memory_kib;
     let target_id = id.clone();
     let revoke_sessions = req.password.is_some() || req.is_admin.is_some();
 
-    let res = tokio::task::spawn_blocking(move || -> anyhow::Result<AdminOp<crate::models::UserInfo>> {
-        let Some((target, _)) = db.get_user_with_hash_by_id(&target_id)? else {
-            return Ok(AdminOp::NotFound);
-        };
-        if req.is_admin == Some(false) && target.is_admin && db.admin_count()? <= 1 {
-            return Ok(AdminOp::BadRequest("Cannot demote the last admin"));
-        }
-        let new_hash = match req.password {
-            Some(ref pw) => Some(hash_password_with_memory(pw, mem_kib)?),
-            None => None,
-        };
-        let dn_trimmed = req
-            .display_name
-            .map(|s| s.trim().to_string());
-        let dn_opt = dn_trimmed
-            .as_deref()
-            .map(|s| if s.is_empty() { None } else { Some(s) });
-        let quota_opt = req
-            .quota_bytes
-            .map(|q| if q > 0 { Some(q) } else { None });
-        let Some(updated) = db.update_user_by_admin(
-            &target_id,
-            dn_opt,
-            req.is_admin,
-            new_hash.as_deref(),
-            quota_opt,
-        )? else {
-            return Ok(AdminOp::NotFound);
-        };
-        if revoke_sessions {
-            db.delete_sessions_for_user(&target_id)?;
-        }
-        Ok(AdminOp::Ok(updated))
-    })
+    let res = tokio::task::spawn_blocking(
+        move || -> anyhow::Result<AdminOp<crate::models::UserInfo>> {
+            let Some((target, _)) = db.get_user_with_hash_by_id(&target_id)? else {
+                return Ok(AdminOp::NotFound);
+            };
+            if req.is_admin == Some(false) && target.is_admin && db.admin_count()? <= 1 {
+                return Ok(AdminOp::BadRequest("Cannot demote the last admin"));
+            }
+            let new_hash = match req.password {
+                Some(ref pw) => Some(hash_password_with_memory(pw, mem_kib)?),
+                None => None,
+            };
+            let dn_trimmed = req.display_name.map(|s| s.trim().to_string());
+            let dn_opt = dn_trimmed
+                .as_deref()
+                .map(|s| if s.is_empty() { None } else { Some(s) });
+            let quota_opt = req.quota_bytes.map(|q| if q > 0 { Some(q) } else { None });
+            let Some(updated) = db.update_user_by_admin(
+                &target_id,
+                dn_opt,
+                req.is_admin,
+                new_hash.as_deref(),
+                quota_opt,
+            )?
+            else {
+                return Ok(AdminOp::NotFound);
+            };
+            if revoke_sessions {
+                db.delete_sessions_for_user(&target_id)?;
+            }
+            Ok(AdminOp::Ok(updated))
+        },
+    )
     .await??;
 
     match res {
         AdminOp::BadRequest(msg) => {
             Ok((StatusCode::BAD_REQUEST, Json(json!({ "error": msg }))).into_response())
         }
-        AdminOp::NotFound => {
-            Ok((StatusCode::NOT_FOUND, Json(json!({ "error": "User not found" }))).into_response())
-        }
+        AdminOp::NotFound => Ok((
+            StatusCode::NOT_FOUND,
+            Json(json!({ "error": "User not found" })),
+        )
+            .into_response()),
         AdminOp::Ok(u) => Ok(Json(u).into_response()),
     }
 }
@@ -798,6 +961,12 @@ async fn delete_user(
     AuthUser(user): AuthUser,
     Path(id): Path<String>,
 ) -> Result<impl IntoResponse, AppError> {
+    enum DeleteOp {
+        Ok(Vec<String>),
+        NotFound,
+        BadRequest(&'static str),
+    }
+
     if !user.is_admin {
         return Ok((
             StatusCode::FORBIDDEN,
@@ -811,12 +980,6 @@ async fn delete_user(
             Json(json!({ "error": "Cannot delete your own account" })),
         )
             .into_response());
-    }
-
-    enum DeleteOp {
-        Ok(Vec<String>),
-        NotFound,
-        BadRequest(&'static str),
     }
 
     let db = state.db.clone();
@@ -840,7 +1003,11 @@ async fn delete_user(
             return Ok((StatusCode::BAD_REQUEST, Json(json!({ "error": msg }))).into_response())
         }
         DeleteOp::NotFound => {
-            return Ok((StatusCode::NOT_FOUND, Json(json!({ "error": "User not found" }))).into_response())
+            return Ok((
+                StatusCode::NOT_FOUND,
+                Json(json!({ "error": "User not found" })),
+            )
+                .into_response())
         }
         DeleteOp::Ok(list) => list,
     };
@@ -867,20 +1034,23 @@ async fn system_specs(
 ) -> Result<impl IntoResponse, AppError> {
     let db = state.db.clone();
     let is_admin = user.is_admin;
-    let stats = tokio::task::spawn_blocking(move || db.get_stats_for_user(&user)).await??;
-    let paths = if is_admin {
-        json!({
-            "config_file": state.config_path,
-            "media_dir": state.media.media_dir,
-            "thumb_dir": state.media.thumb_dir,
-            "temp_dir": state.temp_dir,
-        })
+    let library_stats = tokio::task::spawn_blocking(move || db.get_stats_for_user(&user)).await??;
+    let (device, paths) = if is_admin {
+        (
+            serde_json::to_value(&state.device_profile).unwrap_or(serde_json::Value::Null),
+            json!({
+                "config_file": state.config_path,
+                "media_dir": state.media.media_dir,
+                "thumb_dir": state.media.thumb_dir,
+                "temp_dir": state.temp_dir,
+            }),
+        )
     } else {
-        serde_json::Value::Null
+        (serde_json::Value::Null, serde_json::Value::Null)
     };
     Ok(Json(json!({
-        "device": state.device_profile,
-        "library": stats,
+        "device": device,
+        "library": library_stats,
         "paths": paths,
     })))
 }
@@ -941,10 +1111,9 @@ async fn check_hashes(
             .into_response());
     }
     let db = state.db.clone();
-    let existing = tokio::task::spawn_blocking(move || {
-        db.check_existing_hashes_for_user(&req.hashes, &user)
-    })
-    .await??;
+    let existing =
+        tokio::task::spawn_blocking(move || db.check_existing_hashes_for_user(&req.hashes, &user))
+            .await??;
     Ok(Json(CheckHashesResponse { existing }).into_response())
 }
 
@@ -1006,14 +1175,18 @@ async fn delete_media(
         return Ok((StatusCode::NOT_FOUND, Json(json!({ "error": "Not found" }))).into_response());
     };
 
-    let orig_path = state.media.original_path(&item.relative_path);
+    let orig_path = state.media.original_path(&item.relative_path)?;
     let sha256 = item.sha256.clone();
 
     let db = state.db.clone();
     let deleted =
         tokio::task::spawn_blocking(move || db.delete_media_for_user(&id, &user)).await??;
     if deleted {
-        let _ = tokio::fs::remove_file(orig_path).await;
+        if let Err(e) = tokio::fs::remove_file(&orig_path).await {
+            if e.kind() != std::io::ErrorKind::NotFound {
+                tracing::warn!("Failed to remove media file {:?}: {}", orig_path, e);
+            }
+        }
         let db = state.db.clone();
         let s = sha256.clone();
         let remaining = tokio::task::spawn_blocking(move || db.count_media_by_sha256(&s)).await??;
@@ -1033,7 +1206,13 @@ async fn empty_trash(
     let removed = tokio::task::spawn_blocking(move || db.empty_trash_for_user(&user)).await??;
     let count = removed.len();
     for (rel_path, sha256) in removed {
-        let _ = tokio::fs::remove_file(state.media.original_path(&rel_path)).await;
+        if let Ok(orig) = state.media.original_path(&rel_path) {
+            if let Err(e) = tokio::fs::remove_file(&orig).await {
+                if e.kind() != std::io::ErrorKind::NotFound {
+                    tracing::warn!("Failed to remove trashed file {:?}: {}", orig, e);
+                }
+            }
+        }
         let db = state.db.clone();
         let s = sha256.clone();
         let remaining = tokio::task::spawn_blocking(move || db.count_media_by_sha256(&s)).await??;
@@ -1042,6 +1221,38 @@ async fn empty_trash(
         }
     }
     Ok(Json(json!({ "deleted_count": count })))
+}
+
+async fn stream_multipart_field_to_temp(
+    mut field: axum::extract::multipart::Field<'_>,
+    temp_path: &StdPath,
+    remaining_quota: Option<i64>,
+) -> std::result::Result<(), String> {
+    let mut file = tokio::fs::File::create(temp_path)
+        .await
+        .map_err(|e| e.to_string())?;
+    let mut written_bytes: i64 = 0;
+
+    loop {
+        match field.chunk().await {
+            Ok(Some(chunk)) => {
+                let chunk_len = i64::try_from(chunk.len()).unwrap_or(i64::MAX);
+                written_bytes = written_bytes.saturating_add(chunk_len);
+                if let Some(rem) = remaining_quota {
+                    if written_bytes > rem {
+                        return Err("Storage quota exceeded".to_string());
+                    }
+                }
+                if let Err(e) = file.write_all(&chunk).await {
+                    return Err(e.to_string());
+                }
+            }
+            Ok(None) => break,
+            Err(e) => return Err(format!("Upload stream interrupted: {e}")),
+        }
+    }
+    file.flush().await.map_err(|e| e.to_string())?;
+    Ok(())
 }
 
 async fn upload_media(
@@ -1053,62 +1264,61 @@ async fn upload_media(
     let mut uploaded = Vec::new();
     let mut errors = Vec::new();
 
-    while let Some(mut field) = multipart
+    let mut remaining_quota: Option<i64> = if let Some(quota) = user.quota_bytes {
+        let db = state.db.clone();
+        let uid = user.id.clone();
+        let used_bytes =
+            tokio::task::spawn_blocking(move || db.get_user_used_bytes(&uid)).await??;
+        Some(quota.saturating_sub(used_bytes).max(0))
+    } else {
+        None
+    };
+
+    while let Some(field) = multipart
         .next_field()
         .await
-        .map_err(|e| AppError(anyhow::anyhow!("Multipart error: {}", e)))?
+        .map_err(|e| AppError(anyhow::anyhow!("Multipart error: {e}")))?
     {
-        let filename = field
-            .file_name()
-            .map(|s| s.to_string())
-            .unwrap_or_else(|| format!("upload_{}.bin", Uuid::new_v4()));
+        let filename = field.file_name().map_or_else(
+            || format!("upload_{}.bin", Uuid::new_v4()),
+            std::string::ToString::to_string,
+        );
+
+        let ext = StdPath::new(&filename)
+            .extension()
+            .and_then(|e| e.to_str())
+            .unwrap_or("")
+            .to_lowercase();
+        if classify_extension(&ext).is_none() {
+            errors.push(format!(
+                "{filename}: Unsupported media file extension: .{ext}"
+            ));
+            continue;
+        }
 
         let temp_path = state.temp_dir.join(format!("{}.part", Uuid::new_v4()));
-        let mut file = tokio::fs::File::create(&temp_path).await?;
-        let mut stream_err: Option<String> = None;
-
-        loop {
-            match field.chunk().await {
-                Ok(Some(chunk)) => {
-                    if let Err(e) = file.write_all(&chunk).await {
-                        stream_err = Some(e.to_string());
-                        break;
-                    }
-                }
-                Ok(None) => break,
-                Err(e) => {
-                    stream_err = Some(format!("Upload stream interrupted: {}", e));
-                    break;
-                }
-            }
-        }
-        if let Err(e) = file.flush().await {
-            if stream_err.is_none() {
-                stream_err = Some(e.to_string());
-            }
-        }
-        drop(file);
-
-        if let Some(err_msg) = stream_err {
+        if let Err(err_msg) =
+            stream_multipart_field_to_temp(field, &temp_path, remaining_quota).await
+        {
             let _ = tokio::fs::remove_file(&temp_path).await;
-            errors.push(format!("{}: {}", filename, err_msg));
+            errors.push(format!("{filename}: {err_msg}"));
             continue;
         }
 
         match state
             .media
-            .ingest_uploaded_file_with_quota(
-                temp_path.clone(),
-                filename.clone(),
-                Some(user.id.clone()),
-                user.quota_bytes,
-            )
+            .ingest_uploaded_file_with_quota(&temp_path, &filename, &user.id, user.quota_bytes)
             .await
         {
-            Ok(item) => uploaded.push(item),
+            Ok(item) => {
+                if let Some(rem) = remaining_quota.as_mut() {
+                    *rem = rem.saturating_sub(item.size_bytes).max(0);
+                }
+                uploaded.push(item);
+            }
             Err(e) => {
                 let _ = tokio::fs::remove_file(&temp_path).await;
-                errors.push(format!("{}: {}", filename, e));
+                errors.push(format!("{filename}: {e}"));
             }
         }
     }
@@ -1177,17 +1387,24 @@ async fn serve_thumbnail_for_item(
 
     let size = ThumbSize::parse(query.size.as_deref());
     let etag = format!("\"{}-{}\"", item.sha256, size.as_str());
-    if let Some(inm) = headers.get(header::IF_NONE_MATCH).and_then(|v| v.to_str().ok()) {
+    if let Some(inm) = headers
+        .get(header::IF_NONE_MATCH)
+        .and_then(|v| v.to_str().ok())
+    {
         let matches = inm
             .split(',')
             .any(|tag| tag.trim() == etag || tag.trim() == "*");
         if matches {
-            return Ok(Response::builder()
-                .status(StatusCode::NOT_MODIFIED)
-                .header(header::ETAG, &etag)
-                .header(header::CACHE_CONTROL, "private, max-age=31536000, immutable")
-                .body(Body::empty())
-                .unwrap());
+            return Ok(build_response(
+                Response::builder()
+                    .status(StatusCode::NOT_MODIFIED)
+                    .header(header::ETAG, &etag)
+                    .header(
+                        header::CACHE_CONTROL,
+                        "private, max-age=31536000, immutable",
+                    ),
+                Body::empty(),
+            ));
         }
     }
 
@@ -1201,14 +1418,18 @@ async fn serve_thumbnail_for_item(
     let stream = ReaderStream::with_capacity(file, 32 * 1024);
     let body = Body::from_stream(stream);
 
-    Ok(Response::builder()
-        .status(StatusCode::OK)
-        .header(header::CONTENT_TYPE, "image/jpeg")
-        .header(header::X_CONTENT_TYPE_OPTIONS, "nosniff")
-        .header(header::ETAG, etag)
-        .header(header::CACHE_CONTROL, "private, max-age=31536000, immutable")
-        .body(body)
-        .unwrap())
+    Ok(build_response(
+        Response::builder()
+            .status(StatusCode::OK)
+            .header(header::CONTENT_TYPE, "image/jpeg")
+            .header(header::X_CONTENT_TYPE_OPTIONS, "nosniff")
+            .header(header::ETAG, etag)
+            .header(
+                header::CACHE_CONTROL,
+                "private, max-age=31536000, immutable",
+            ),
+        body,
+    ))
 }
 
 async fn stream_media_file(
@@ -1230,10 +1451,11 @@ async fn stream_media_for_item(
     item: MediaItem,
     headers: HeaderMap,
 ) -> Result<Response, AppError> {
-    let file_path = state.media.original_path(&item.relative_path);
-    let mut file = match tokio::fs::File::open(&file_path).await {
-        Ok(f) => f,
-        Err(_) => return Ok(StatusCode::NOT_FOUND.into_response()),
+    let Ok(file_path) = state.media.original_path(&item.relative_path) else {
+        return Ok(StatusCode::NOT_FOUND.into_response());
+    };
+    let Ok(mut file) = tokio::fs::File::open(&file_path).await else {
+        return Ok(StatusCode::NOT_FOUND.into_response());
     };
 
     let file_size = file.metadata().await?.len();
@@ -1247,40 +1469,42 @@ async fn stream_media_for_item(
             let stream = ReaderStream::with_capacity(limited, chunk_bytes);
             let body = Body::from_stream(stream);
 
-            return Ok(Response::builder()
-                .status(StatusCode::PARTIAL_CONTENT)
-                .header(header::CONTENT_TYPE, item.mime_type)
-                .header(header::X_CONTENT_TYPE_OPTIONS, "nosniff")
-                .header(header::ACCEPT_RANGES, "bytes")
-                .header(header::CONTENT_LENGTH, length.to_string())
-                .header(
-                    header::CONTENT_RANGE,
-                    format!("bytes {}-{}/{}", start, end, file_size),
-                )
-                .header(header::CACHE_CONTROL, "private, max-age=86400")
-                .body(body)
-                .unwrap());
-        } else {
-            return Ok(Response::builder()
-                .status(StatusCode::RANGE_NOT_SATISFIABLE)
-                .header(header::CONTENT_RANGE, format!("bytes */{}", file_size))
-                .body(Body::empty())
-                .unwrap());
+            return Ok(build_response(
+                Response::builder()
+                    .status(StatusCode::PARTIAL_CONTENT)
+                    .header(header::CONTENT_TYPE, item.mime_type)
+                    .header(header::X_CONTENT_TYPE_OPTIONS, "nosniff")
+                    .header(header::ACCEPT_RANGES, "bytes")
+                    .header(header::CONTENT_LENGTH, length.to_string())
+                    .header(
+                        header::CONTENT_RANGE,
+                        format!("bytes {start}-{end}/{file_size}"),
+                    )
+                    .header(header::CACHE_CONTROL, "private, max-age=86400"),
+                body,
+            ));
         }
+        return Ok(build_response(
+            Response::builder()
+                .status(StatusCode::RANGE_NOT_SATISFIABLE)
+                .header(header::CONTENT_RANGE, format!("bytes */{file_size}")),
+            Body::empty(),
+        ));
     }
 
     let stream = ReaderStream::with_capacity(file, chunk_bytes);
     let body = Body::from_stream(stream);
 
-    Ok(Response::builder()
-        .status(StatusCode::OK)
-        .header(header::CONTENT_TYPE, item.mime_type)
-        .header(header::X_CONTENT_TYPE_OPTIONS, "nosniff")
-        .header(header::ACCEPT_RANGES, "bytes")
-        .header(header::CONTENT_LENGTH, file_size.to_string())
-        .header(header::CACHE_CONTROL, "private, max-age=86400")
-        .body(body)
-        .unwrap())
+    Ok(build_response(
+        Response::builder()
+            .status(StatusCode::OK)
+            .header(header::CONTENT_TYPE, item.mime_type)
+            .header(header::X_CONTENT_TYPE_OPTIONS, "nosniff")
+            .header(header::ACCEPT_RANGES, "bytes")
+            .header(header::CONTENT_LENGTH, file_size.to_string())
+            .header(header::CACHE_CONTROL, "private, max-age=86400"),
+        body,
+    ))
 }
 
 fn parse_byte_range(header_val: &str, total_size: u64) -> Option<(u64, u64)> {
@@ -1363,10 +1587,26 @@ async fn update_album(
     }
     let db = state.db.clone();
     let updated =
-        tokio::task::spawn_blocking(move || db.update_album_for_user(&id, &req, &user)).await??;
+        tokio::task::spawn_blocking(move || db.update_album_for_user(&id, &req, &user)).await?;
     match updated {
-        Some(album) => Ok(Json(album).into_response()),
-        None => Ok((StatusCode::NOT_FOUND, Json(json!({ "error": "Album not found" }))).into_response()),
+        Ok(Some(album)) => Ok(Json(album).into_response()),
+        Ok(None) => Ok((
+            StatusCode::NOT_FOUND,
+            Json(json!({ "error": "Album not found" })),
+        )
+            .into_response()),
+        Err(e) => {
+            let msg = e.to_string();
+            if msg.contains("Invalid cover_media_id") {
+                Ok((
+                    StatusCode::BAD_REQUEST,
+                    Json(json!({ "error": "Invalid cover_media_id" })),
+                )
+                    .into_response())
+            } else {
+                Err(AppError(e))
+            }
+        }
     }
 }
 
@@ -1394,7 +1634,11 @@ async fn add_album_items(
     .await??;
     match res {
         Some(added) => Ok(Json(json!({ "added": added })).into_response()),
-        None => Ok((StatusCode::NOT_FOUND, Json(json!({ "error": "Album not found" }))).into_response()),
+        None => Ok((
+            StatusCode::NOT_FOUND,
+            Json(json!({ "error": "Album not found" })),
+        )
+            .into_response()),
     }
 }
 
@@ -1445,6 +1689,12 @@ async fn create_invite(
     let token_hash = hash_session_token(&raw_token);
     let is_admin = req.is_admin.unwrap_or(false);
     let quota_bytes = req.quota_bytes.filter(|&q| q > 0);
+    let _hash_permit = state
+        .auth_hash_semaphore
+        .acquire()
+        .await
+        .map_err(|e| AppError(e.into()))?;
+
     let db = state.db.clone();
     let uid = user.id.clone();
 
@@ -1482,11 +1732,18 @@ async fn delete_invite(
 
 async fn auth_register(
     State(state): State<Arc<AppState>>,
+    peer: Option<ConnectInfo<SocketAddr>>,
     headers: HeaderMap,
     Json(req): Json<RegisterRequest>,
 ) -> Result<Response, AppError> {
+    enum RegOutcome {
+        Ok((crate::models::UserInfo, String)),
+        InvalidInvite,
+        RegistrationDisabled,
+    }
+
     let username = req.username.trim().to_string();
-    if username.len() < 3 || username.chars().any(|c| c.is_control()) {
+    if username.len() < 3 || username.chars().any(char::is_control) {
         return Ok((
             StatusCode::BAD_REQUEST,
             Json(json!({ "error": "Username must be at least 3 valid characters" })),
@@ -1506,17 +1763,19 @@ async fn auth_register(
         .map(|s| s.trim().to_string())
         .filter(|s| !s.is_empty());
 
-    let limit_key = rate_limit_key(&headers, "register");
+    let peer_addr = peer.map(|ConnectInfo(a)| a);
+    let limit_key = rate_limit_key(&headers, peer_addr, &state.trusted_proxies, "register");
     if let Some(wait_secs) = state.login_limiter.check_limited(&limit_key) {
-        return Ok(Response::builder()
-            .status(StatusCode::TOO_MANY_REQUESTS)
-            .header(header::RETRY_AFTER, wait_secs.to_string())
-            .header(header::CONTENT_TYPE, "application/json")
-            .body(Body::from(
-                json!({ "error": format!("Too many failed registration attempts. Try again in {}s.", wait_secs) })
+        return Ok(build_response(
+            Response::builder()
+                .status(StatusCode::TOO_MANY_REQUESTS)
+                .header(header::RETRY_AFTER, wait_secs.to_string())
+                .header(header::CONTENT_TYPE, "application/json"),
+            Body::from(
+                json!({ "error": format!("Too many failed registration attempts. Try again in {wait_secs}s.") })
                     .to_string(),
-            ))
-            .unwrap());
+            ),
+        ));
     }
 
     let display_name = req
@@ -1528,11 +1787,11 @@ async fn auth_register(
     let ttl_secs = state.session_ttl_secs;
     let db = state.db.clone();
 
-    enum RegOutcome {
-        Ok((crate::models::UserInfo, String)),
-        InvalidInvite,
-        RegistrationDisabled,
-    }
+    let _hash_permit = state
+        .auth_hash_semaphore
+        .acquire()
+        .await
+        .map_err(|e| AppError(e.into()))?;
 
     let created = tokio::task::spawn_blocking(move || -> anyhow::Result<RegOutcome> {
         let user = if let Some(ref tok) = invite_token {
@@ -1543,7 +1802,8 @@ async fn auth_register(
                 &username,
                 display_name.as_deref(),
                 &hash,
-            )? else {
+            )?
+            else {
                 return Ok(RegOutcome::InvalidInvite);
             };
             u
@@ -1594,15 +1854,20 @@ async fn auth_register(
         Err(e) => return Err(AppError(e.into())),
     };
 
-    let cookie = build_session_cookie(&headers, &raw_token, ttl_secs);
-    Ok(Response::builder()
-        .status(StatusCode::CREATED)
-        .header(header::SET_COOKIE, cookie)
-        .header(header::CONTENT_TYPE, "application/json")
-        .body(Body::from(
-            json!({ "user": user, "token": raw_token }).to_string(),
-        ))
-        .unwrap())
+    let cookie = build_session_cookie(
+        &headers,
+        peer_addr,
+        &state.trusted_proxies,
+        &raw_token,
+        ttl_secs,
+    );
+    Ok(build_response(
+        Response::builder()
+            .status(StatusCode::CREATED)
+            .header(header::SET_COOKIE, cookie)
+            .header(header::CONTENT_TYPE, "application/json"),
+        Body::from(json!({ "user": user, "token": raw_token }).to_string()),
+    ))
 }
 
 async fn list_album_shares(
@@ -1614,7 +1879,11 @@ async fn list_album_shares(
     let res = tokio::task::spawn_blocking(move || db.list_album_shares(&id, &user)).await??;
     match res {
         Some(shares) => Ok(Json(shares).into_response()),
-        None => Ok((StatusCode::NOT_FOUND, Json(json!({ "error": "Album not found" }))).into_response()),
+        None => Ok((
+            StatusCode::NOT_FOUND,
+            Json(json!({ "error": "Album not found" })),
+        )
+            .into_response()),
     }
 }
 
@@ -1646,7 +1915,11 @@ async fn add_album_share(
 
     match res {
         Ok(Some(share)) => Ok((StatusCode::CREATED, Json(share)).into_response()),
-        Ok(None) => Ok((StatusCode::NOT_FOUND, Json(json!({ "error": "Album not found" }))).into_response()),
+        Ok(None) => Ok((
+            StatusCode::NOT_FOUND,
+            Json(json!({ "error": "Album not found" })),
+        )
+            .into_response()),
         Err(e) => Ok((
             StatusCode::BAD_REQUEST,
             Json(json!({ "error": e.to_string() })),
@@ -1661,10 +1934,9 @@ async fn remove_album_share(
     Path((id, target_user_id)): Path<(String, String)>,
 ) -> Result<impl IntoResponse, AppError> {
     let db = state.db.clone();
-    let removed = tokio::task::spawn_blocking(move || {
-        db.remove_album_share(&id, &target_user_id, &user)
-    })
-    .await??;
+    let removed =
+        tokio::task::spawn_blocking(move || db.remove_album_share(&id, &target_user_id, &user))
+            .await??;
     Ok(Json(json!({ "removed": removed })))
 }
 
@@ -1677,7 +1949,11 @@ async fn list_share_links(
     let res = tokio::task::spawn_blocking(move || db.list_share_links(&id, &user)).await??;
     match res {
         Some(links) => Ok(Json(links).into_response()),
-        None => Ok((StatusCode::NOT_FOUND, Json(json!({ "error": "Album not found" }))).into_response()),
+        None => Ok((
+            StatusCode::NOT_FOUND,
+            Json(json!({ "error": "Album not found" })),
+        )
+            .into_response()),
     }
 }
 
@@ -1699,7 +1975,11 @@ async fn create_share_link(
     .await??;
     match res {
         Some(link) => Ok((StatusCode::CREATED, Json(link)).into_response()),
-        None => Ok((StatusCode::NOT_FOUND, Json(json!({ "error": "Album not found" }))).into_response()),
+        None => Ok((
+            StatusCode::NOT_FOUND,
+            Json(json!({ "error": "Album not found" })),
+        )
+            .into_response()),
     }
 }
 
@@ -1722,7 +2002,11 @@ async fn get_public_share(
     let res = tokio::task::spawn_blocking(move || db.get_public_share_album(&token)).await??;
     match res {
         Some((album, items)) => Ok(Json(json!({ "album": album, "items": items })).into_response()),
-        None => Ok((StatusCode::NOT_FOUND, Json(json!({ "error": "Share link not found or expired" }))).into_response()),
+        None => Ok((
+            StatusCode::NOT_FOUND,
+            Json(json!({ "error": "Share link not found or expired" })),
+        )
+            .into_response()),
     }
 }
 
@@ -1733,10 +2017,9 @@ async fn serve_public_share_thumb(
     headers: HeaderMap,
 ) -> Result<Response, AppError> {
     let db = state.db.clone();
-    let item = tokio::task::spawn_blocking(move || {
-        db.get_public_share_media_item(&token, &media_id)
-    })
-    .await??;
+    let item =
+        tokio::task::spawn_blocking(move || db.get_public_share_media_item(&token, &media_id))
+            .await??;
     let Some(item) = item else {
         return Ok(StatusCode::NOT_FOUND.into_response());
     };
@@ -1749,10 +2032,9 @@ async fn stream_public_share_file(
     headers: HeaderMap,
 ) -> Result<Response, AppError> {
     let db = state.db.clone();
-    let item = tokio::task::spawn_blocking(move || {
-        db.get_public_share_media_item(&token, &media_id)
-    })
-    .await??;
+    let item =
+        tokio::task::spawn_blocking(move || db.get_public_share_media_item(&token, &media_id))
+            .await??;
     let Some(item) = item else {
         return Ok(StatusCode::NOT_FOUND.into_response());
     };
@@ -1769,9 +2051,10 @@ impl<E: Into<anyhow::Error>> From<E> for AppError {
 
 impl IntoResponse for AppError {
     fn into_response(self) -> Response {
+        tracing::error!("Internal server error: {:?}", self.0);
         (
             StatusCode::INTERNAL_SERVER_ERROR,
-            Json(json!({ "error": self.0.to_string() })),
+            Json(json!({ "error": "Internal server error" })),
         )
             .into_response()
     }

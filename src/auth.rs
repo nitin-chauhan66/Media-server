@@ -25,7 +25,7 @@ pub struct AuthUser(pub UserInfo);
 fn argon2_instance(memory_kib: u32) -> anyhow::Result<Argon2<'static>> {
     let mem = memory_kib.max(4096);
     let params = Params::new(mem, 2, 1, None)
-        .map_err(|e| anyhow::anyhow!("Invalid Argon2 parameters: {}", e))?;
+        .map_err(|e| anyhow::anyhow!("Invalid Argon2 parameters: {e}"))?;
     Ok(Argon2::new(Algorithm::Argon2id, Version::V0x13, params))
 }
 
@@ -33,7 +33,7 @@ pub fn hash_password_with_memory(password: &str, memory_kib: u32) -> anyhow::Res
     let salt = SaltString::generate(&mut OsRng);
     let hash = argon2_instance(memory_kib)?
         .hash_password(password.as_bytes(), &salt)
-        .map_err(|e| anyhow::anyhow!("Password hashing failed: {}", e))?
+        .map_err(|e| anyhow::anyhow!("Password hashing failed: {e}"))?
         .to_string();
     Ok(hash)
 }
@@ -65,8 +65,14 @@ pub fn hash_session_token(raw_token: &str) -> String {
 }
 
 pub fn extract_token_from_headers(headers: &axum::http::HeaderMap) -> Option<String> {
-    if let Some(auth_hdr) = headers.get(header::AUTHORIZATION).and_then(|v| v.to_str().ok()) {
-        if let Some(bearer) = auth_hdr.strip_prefix("Bearer ").or_else(|| auth_hdr.strip_prefix("bearer ")) {
+    if let Some(auth_hdr) = headers
+        .get(header::AUTHORIZATION)
+        .and_then(|v| v.to_str().ok())
+    {
+        if let Some(bearer) = auth_hdr
+            .strip_prefix("Bearer ")
+            .or_else(|| auth_hdr.strip_prefix("bearer "))
+        {
             let trimmed = bearer.trim();
             if !trimmed.is_empty() {
                 return Some(trimmed.to_string());
