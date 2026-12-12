@@ -40,7 +40,7 @@ FROM scratch AS runtime
 LABEL org.opencontainers.image.title="lumina-media" \
       org.opencontainers.image.description="Self-hosted Google Photos-like media server with embedded Web UI" \
       org.opencontainers.image.source="https://github.com/nitin-chauhan66/Media-server" \
-      org.opencontainers.image.version="0.1.3"
+      org.opencontainers.image.version="0.1.4"
 
 COPY --link --from=builder --chown=65532:65532 /rootfs/data /data
 COPY --link --from=builder --chown=65532:65532 /rootfs/media /media

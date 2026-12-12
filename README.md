@@ -399,7 +399,7 @@ Push a version tag matching `v*` to trigger [`.github/workflows/release.yml`](.g
 
 ```bash
 git add .
-git commit -m "Release v0.1.3"
-git tag v0.1.3
+git commit -m "Release v0.1.4"
+git tag v0.1.4
 git push origin main --tags
 ```
