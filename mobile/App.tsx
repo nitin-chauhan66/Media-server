@@ -1,10 +1,12 @@
 import { MaterialIcons } from '@expo/vector-icons';
+import * as Haptics from 'expo-haptics';
 import { StatusBar } from 'expo-status-bar';
-import React, { useCallback, useState } from 'react';
+import React, { useCallback, useRef, useState } from 'react';
 import { ActivityIndicator, Pressable, StyleSheet, Text, View } from 'react-native';
 import { GestureHandlerRootView } from 'react-native-gesture-handler';
 import { SafeAreaProvider, useSafeAreaInsets } from 'react-native-safe-area-context';
 import './src/services/backup';
+import { LuminaLogo } from './src/components/LuminaLogo';
 import { AppProvider, useAppAuth, useTheme } from './src/context/AppContext';
 import { AlbumsScreen } from './src/screens/AlbumsScreen';
 import { AuthScreen } from './src/screens/AuthScreen';
@@ -26,6 +28,7 @@ const MainShell: React.FC = () => {
   const { ready, user } = useAppAuth();
   const insets = useSafeAreaInsets();
   const [tab, setTab] = useState<AppTab>('photos');
+  const tabRef = useRef<AppTab>('photos');
   const [visitedTabs, setVisitedTabs] = useState<{
     photos: boolean;
     device: boolean;
@@ -41,8 +44,12 @@ const MainShell: React.FC = () => {
   const [settingsSession, setSettingsSession] = useState(0);
 
   const handleSelectTab = useCallback((next: AppTab) => {
-    setTab(next);
-    setVisitedTabs((prev) => (prev[next] ? prev : { ...prev, [next]: true }));
+    if (next !== tabRef.current) {
+      tabRef.current = next;
+      Haptics.selectionAsync().catch(() => {});
+      setTab(next);
+      setVisitedTabs((prev) => (prev[next] ? prev : { ...prev, [next]: true }));
+    }
   }, []);
 
   const openSettings = useCallback(() => {
@@ -53,8 +60,9 @@ const MainShell: React.FC = () => {
 
   if (!ready) {
     return (
-      <View style={[styles.boot, { backgroundColor: colors.background }]}>
+      <View style={[styles.boot, { backgroundColor: colors.background, gap: 16 }]}>
         <StatusBar style={colors.isDark ? 'light' : 'dark'} />
+        <LuminaLogo size={64} />
         <ActivityIndicator size="large" color={colors.primary} />
       </View>
     );
@@ -110,6 +118,7 @@ const MainShell: React.FC = () => {
 
       {/* Material Design 3 Bottom Navigation Bar */}
       <View
+        accessibilityRole="tablist"
         style={[
           styles.navBar,
           {
