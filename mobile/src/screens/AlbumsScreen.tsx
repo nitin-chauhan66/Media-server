@@ -598,7 +598,7 @@ export const AlbumsScreen: React.FC = () => {
                 onPress={(e) => e.stopPropagation()}
               >
                 <Text style={[styles.dialogTitle, { color: colors.onSurface }]}>
-                  Share "{shareTarget?.name}"
+                  Share &ldquo;{shareTarget?.name}&rdquo;
                 </Text>
                 {shareError ? (
                   <Text selectable style={{ color: colors.error, fontSize: 12, marginBottom: 8 }}>
